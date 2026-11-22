@@ -321,7 +321,70 @@ def _unit_pairs(cfg: Config, unit_arg: str) -> list[tuple[str, str]] | None:
     return sorted(pairs)
 
 
+def run_class(cfg: Config, old: str, new: str, dry_run: bool = False) -> int:
+    """dk rename --class OLD NEW (classrename.py): symbols, sources, headers and docs in one
+    transaction; the linked build must still match and every unit it touched must still compile."""
+    from . import classrename
+    from .matching import load_objdiff_units, quoted_includes
+    cfg_path = cfg.root / dtkconfig.path(cfg)
+    tx = classrename.ByteTransaction()
+    if dry_run:
+        pairs = classrename.symbol_pairs((cfg.root / cfg.platform_options["symbols"]).read_text(errors="replace"), old, new)
+        for a, b in pairs:
+            print(f"{a} -> {b}")
+        mentions = classrename.leftovers(cfg, old)
+        print(f"{len(pairs)} symbol(s), {len(mentions)} mention(s) of {old} in {len({m.rsplit(':', 1)[0] for m in mentions})} "
+              f"file(s) (dry run: nothing changed)")
+        return OK
+    pairs, changed, errors = classrename.stage(cfg, tx, old, new, extra=[cfg_path])
+    if errors:
+        for e in errors:
+            print(f"error: {e}")
+        return USAGE
+    if not changed:
+        print(f"nothing names a class {old}")
+        return OK
+    touched = set(changed)
+    try:
+        units = [u for u in load_objdiff_units(cfg) if u.get("base_path")]
+    except Exception:
+        units = []
+    objects = sorted(u["base_path"] for u in units
+                     if (src := u.get("metadata", {}).get("source_path", "")) and
+                     (src in touched or touched & set(quoted_includes(cfg, cfg.root / src))))
+    problem = ""
+    proc = fresh.build(cfg, fresh.hash_target(cfg), timeout=300, own=tuple(objects))
+    if proc.returncode != 0:
+        problem = f"the linked build no longer matches with this rename:\n{build_errors(proc.stdout + proc.stderr)}"
+    elif objects:
+        from ...core.build import failed_outputs
+        proc = fresh.build(cfg, ["-k", "0", *objects], timeout=600, own=tuple(objects))
+        failed = sorted(set(failed_outputs(proc.stdout)) & set(objects)) if proc.returncode != 0 else []
+        if failed:
+            problem = f"{len(failed)} unit(s) no longer compile with this rename: {', '.join(failed[:6])}"
+    if problem:
+        print(f"REJECTED: {problem}")
+        if any(a.startswith("__RTTI__") for a, _ in pairs):
+            print(f"note: {old} has RTTI: its name is a string in the original binary, so no other name can match")
+        tx.rollback()
+        fresh.build(cfg, fresh.hash_target(cfg))
+        print(f"({len(changed)} file(s) restored)")
+        return MISMATCH
+    print(f"renamed class {old} -> {new}: {len(pairs)} symbol(s), {len(changed)} file(s); build still matches, "
+          f"{len(objects)} unit(s) that use it compile")
+    left = classrename.leftovers(cfg, old)
+    if left:
+        print(f"still naming {old}: {', '.join(left[:8])}{' ...' if len(left) > 8 else ''}")
+    print("commit the changed files together: ./dk commit-tools --integrate (coordinator) or name them")
+    return OK
+
+
 def run(cfg: Config, args: argparse.Namespace) -> int:
+    if getattr(args, "class_", False):
+        if len(args.names) != 2 or args.unit:
+            print("error: --class takes exactly OLD NEW (bare class names)")
+            return USAGE
+        return run_class(cfg, args.names[0], args.names[1], args.dry_run)
     if args.unit:
         pairs = _unit_pairs(cfg, args.unit)
         if pairs is None:
@@ -396,6 +459,9 @@ def _configure(p: argparse.ArgumentParser) -> None:
                    "(fn_ADDR__Class...), and virtuals/destructors/thunks found by vtable slot or offset, "
                    "to the compiled mangled name")
     p.add_argument("names", nargs="*", help="OLD NEW pairs; OLD may be an address (0x80401540) for a repeated name")
+    p.add_argument("--class", dest="class_", action="store_true",
+                   help="OLD NEW are class names: rename every symbol whose mangled name mentions the class, the class "
+                        "name in sources, headers and project docs, in one step (all restored if the build breaks)")
     p.add_argument("--no-sources", action="store_true", help="do not rewrite placeholder references in src/ include/")
     p.add_argument("--local", action="store_true",
                    help="new names are scope:local and may repeat other TUs' local names (same-named statics)")

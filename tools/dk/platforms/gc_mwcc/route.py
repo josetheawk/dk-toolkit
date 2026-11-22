@@ -9,8 +9,9 @@ data decide them), `giant` (over 1 KB), `fresh` (not written), `compiler-version
 another compiler or as C, per the sweep), `unit-data` (only relocations differ: pool offsets or data
 layout), `far` (below --min-near), then by the diff: `near-register` (register numbers only),
 `near-scheduling` (the same instructions in another order), `near-shape` (anything else).
-Workers: cpu (regs/close), lora (the model), claude (giants, and anything idle for --promote
-attempts), blocked (fix the unit first: data, naming, flags). `llm-grind --class C` reads this.
+Workers: cpu (regs/close: every near class), lora (the model: no class until a model passes the replay gate, see
+WORKER), claude (giants, drafts, and anything idle for --promote attempts), blocked (fix the unit first: data,
+naming, flags). `llm-grind --class C` reads this.
 """
 
 from __future__ import annotations
@@ -28,7 +29,10 @@ GIANT = 0x400
 CLASSES = ("near-register", "near-scheduling", "near-shape", "unit-data", "sinit", "compiler-version", "far", "fresh",
            "giant")
 WORKERS = ("cpu", "lora", "claude", "blocked", "frozen")      # frozen: the LoRA-2 gate and near-samples (gate.py)
-WORKER = {"near-register": "cpu", "near-scheduling": "lora", "near-shape": "lora", "far": "lora", "fresh": "lora",
+# No class waits on `lora` until a model passes the gate: on the hand-fix replay (`close --fixes`) it finds 20% more
+# fixes than the CPU order at the same number of compiles. Until then near classes go to the CPU queue (close --queue
+# --moves mix) and drafts (far, fresh) to claude; `llm-grind --class C` still runs a model by hand.
+WORKER = {"near-register": "cpu", "near-scheduling": "cpu", "near-shape": "cpu", "far": "claude", "fresh": "claude",
           "giant": "claude", "unit-data": "blocked", "sinit": "blocked", "compiler-version": "blocked"}
 WHY = {"near-register": "register numbers only (dk regs, dk close)", "near-scheduling": "same instructions, other order",
        "near-shape": "different instructions", "unit-data": "only relocations differ: pool offsets or data layout "
@@ -89,12 +93,14 @@ def classify(name: str, size: int, pct: float, kind: str | None, swept: bool, mi
 
 def route_rows(open_functions: list[dict], diffs: dict, swept: dict, attempts: dict, min_near: float = 80.0,
                promote: int = 2, frozen: dict | None = None, blockers: dict | None = None, version: str | None = None,
-               frozen_fns: set | None = None, strict: bool = False) -> list[dict]:
+               frozen_fns: set | None = None, strict: bool = False, guard: bool = True) -> list[dict]:
     """One row per open function: class, worker, why, data sections still open in its unit, past attempts,
     the diff `kind`, the latest `blocker` tag (blockers.jsonl) with the `playbook_version` it was recorded under,
     and `fresh` (see blockers.is_fresh). diffs: unit -> (function -> instruction-list pair, open data sections);
     swept: source path -> variant; frozen: (unit, function) -> gate set; blockers: function -> latest row;
-    version: the current playbook version; frozen_fns: benchmark and held-out function names."""
+    version: the current playbook version; frozen_fns: benchmark and held-out function names; guard: False when
+    the commit guard is off (dk.toml [platform.frozen] guard = false): a frozen function then keeps its class's
+    worker (it may be decompiled) and only carries the `frozen` mark the queues and datasets skip it by."""
     from . import blockers as bl
     rows = []
     for f in open_functions:
@@ -108,21 +114,49 @@ def route_rows(open_functions: list[dict], diffs: dict, swept: dict, attempts: d
         if worker not in ("blocked", "claude") and a.get("idle", 0) >= promote:
             worker = "claude"                                   # idle nights promote to a closer
         held = (frozen or {}).get((f["unit"], f["function"]), "")
-        if held:
+        if held and guard:
             worker = "frozen"                                   # a gate or near-sample function: no worker may touch it
         why = WHY[cls] + (f": {variant}" if cls == "compiler-version" else "") \
             + (f": {', '.join(data_open)} open" if cls == "unit-data" and data_open else "") \
             + (" (no object to diff)" if cls.startswith("near") and pair is None else "") \
-            + (f" [FROZEN: {held}, barred from grinding and training]" if held else "")
+            + (f" [FROZEN: {held}, barred from grinding and training]" if held and guard else
+               f" [eval set {held}: open to decompile; unattended queues and training skip it]" if held else "")
         b = (blockers or {}).get(f["function"]) or {}
         row = {"unit": f["unit"], "function": f["function"], "address": f["address"], "size": f["size"],
                "fuzzy": round(f["fuzzy"], 2), "class": cls, "worker": worker, "why": why, "data_open": data_open,
                "attempts": a.get("attempts", 0), "idle": a.get("idle", 0), "best": a.get("best"),
-               "candidate": a.get("candidate"), "frozen": held, "kind": kind, "blocker": b.get("blocker"),
+               "candidate": a.get("candidate"), "frozen": held, "guarded": bool(held and guard), "kind": kind,
+               "blocker": b.get("blocker"),
                "playbook_version": b.get("playbook_version")}
         row["fresh"] = not held and bl.is_fresh(row, version, frozen_fns or set(), min_near, strict)
         rows.append(row)
     return rows
+
+
+def frozen_only(rows: list[dict]) -> list[dict]:
+    """The units whose remaining open functions are all frozen-set ones (the units a frozen set alone keeps
+    from linking, as far as functions go): unit, functions, bytes, sets, the functions; most bytes first."""
+    by_unit: dict[str, list[dict]] = {}
+    for r in rows:
+        by_unit.setdefault(r["unit"], []).append(r)
+    out = [{"unit": u, "functions": len(rs), "bytes": sum(r["size"] for r in rs),
+            "sets": sorted({r["frozen"] for r in rs}),
+            "open": [{"function": r["function"], "size": r["size"], "fuzzy": r["fuzzy"], "class": r["class"],
+                      "worker": r["worker"], "set": r["frozen"], "claimed": r.get("claimed", "")}
+                     for r in sorted(rs, key=lambda r: -r["fuzzy"])]}
+           for u, rs in by_unit.items() if all(r.get("frozen") for r in rs)]
+    return sorted(out, key=lambda u: (-u["bytes"], u["unit"]))
+
+
+def render_frozen_only(units: list[dict], guard: bool) -> list[str]:
+    out = [f"{len(units)} unit(s) whose open functions are all in a frozen set "
+           f"({sum(u['functions'] for u in units)} function(s), 0x{sum(u['bytes'] for u in units):X} bytes); the commit guard is "
+           + ("ON: commits that edit them are refused" if guard else "off: they may be decompiled and saved")]
+    for u in units:
+        out.append(f"{u['unit']}  {u['functions']} open, 0x{u['bytes']:X} B  [{', '.join(u['sets'])}]")
+        out += [f"  {f['function']} 0x{f['size']:X} {f['fuzzy']:.2f}% {f['class']} -> {f['worker']}"
+                + (f"  [claimed: {f['claimed']}]" if f.get("claimed") else "") for f in u["open"]]
+    return out
 
 
 def select(rows: list[dict], spec: str) -> list[dict]:
@@ -226,12 +260,13 @@ def table(cfg: Config, min_near: float = 80.0, promote: int = 2, sweep: Path | N
     wanted = {f["unit"] for f in open_functions}
     diffs = {u["name"]: unit_diff(cfg, u) for u in load_objdiff_units(cfg) if u["name"] in wanted and u.get("base_path")}
     from . import blockers as bl
+    from ...core.frozen import guard_on
     from .gate import frozen_keys
     ddir = data_dir(cfg)
     frozen = frozen_keys(cfg)                                # the one union (benchmark and held-out included)
     return route_rows(open_functions, diffs, load_sweep(sweep or sweep_path(cfg)), load_attempts(ddir),
                       min_near, promote, frozen, bl.load(ddir), bl.playbook_version(cfg),
-                      set(frozen), strict)
+                      set(frozen), strict, guard_on(cfg))
 
 
 # ---- the command ------------------------------------------------------------------------------------
@@ -327,12 +362,33 @@ def run_unlock(cfg: Config, rows: list[dict], args: argparse.Namespace) -> int:
 def run(cfg: Config, args: argparse.Namespace) -> int:
     if args.record or args.backfill:
         return run_blockers(cfg, args)
+    import sys
+    from ...core import progress
+    why, did = (progress.stale(cfg), "") if args.no_build else progress.refresh(cfg)
+    if did:
+        print(f"note: {did}", file=sys.stderr)
+    if why:                                             # stderr: --json's stdout stays the rows
+        print(f"warning: {why}" + (" (run without --no-build, or ./dk build)" if args.no_build else ""), file=sys.stderr)
     rows = table(cfg, args.min_near, args.promote, Path(args.sweep) if args.sweep else None, args.unit, args.strict)
     if rows is None:
         print("error: no objdiff report yet (./dk build)")
         return USAGE
+    if args.exclude_file:                               # mark what the session's claims file names
+        from ...core.claims import Claims
+        try:
+            claims = Claims.load(args.exclude_file)
+        except OSError as e:
+            print(f"error: {e}")
+            return USAGE
+        for r in rows:
+            r["claimed"] = claims.of(r["function"], r.get("source", ""), r["unit"]) or ""
     if args.unlock:
         return run_unlock(cfg, rows, args)
+    if args.frozen_only:
+        from ...core.frozen import guard_on
+        units = frozen_only(rows)
+        print(json.dumps(units, indent=1) if args.json else "\n".join(render_frozen_only(units, guard_on(cfg))))
+        return OK
     try:
         rows = select(rows, args.klass)
     except ValueError as e:
@@ -352,6 +408,11 @@ def run(cfg: Config, args: argparse.Namespace) -> int:
 
 def _configure(p: argparse.ArgumentParser) -> None:
     p.add_argument("--json", action="store_true", help="the summary and every row as JSON")
+    p.add_argument("--exclude-file", default="", metavar="F", help="a claims file (core/claims.py): rows it names get "
+                   "`claimed` (--json) and `[claimed: NAME]` in --frozen-only")
+    p.add_argument("--no-build", action="store_true", help="read the report as it is: by default a report older than "
+                   "HEAD or than a source file is rebuilt first (a stale one lists exact functions as open and names a "
+                   "function's unit from before a split)")
     p.add_argument("--class", dest="klass", default="", metavar="C[,C]", help="only these classes (or workers)")
     p.add_argument("--unit", default="", help="only units or functions whose name contains this")
     p.add_argument("--min-near", type=float, default=80.0, help="lowest %% for a near miss (default 80)")
@@ -376,6 +437,8 @@ def _configure(p: argparse.ArgumentParser) -> None:
     p.add_argument("--unlock", action="store_true", help="unlinked units ranked by code linked per unit of blocker "
                    "cost (unlock.py: open functions, open data sections, layout; cost table overridable in dk.toml "
                    "[platform.unlock]), held units apart, and the linked %% per worker if its blockers were done")
+    p.add_argument("--frozen-only", action="store_true", help="list the units whose remaining open functions are all "
+                   "in a frozen eval set (with [platform.frozen] guard = false these are open to decompile)")
     p.add_argument("--data", action="store_true", help="with --unlock: only the open data sections, per unit")
     p.add_argument("--thaw", default=None, metavar="SET[,SET]", help="with --unlock: frozen sets CPU tools may work "
                    "(default none since 2026-11-18: every eval set is frozen; a thawed function is still refused at commit "

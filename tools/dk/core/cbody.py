@@ -844,7 +844,8 @@ def functions(src: str) -> list[FunctionSpan]:
 
 
 def _function_head(h: list[Tok]) -> str | None:
-    if not h or any(x.text == "=" and x.kind == "op" for x in h[:_paren_index(h)]):
+    if not h or any(x.text == "=" and x.kind == "op" and not (j and h[j - 1].text == "operator")
+                    for j, x in enumerate(h[:_paren_index(h)])):     # `operator=` is a name, not an initializer
         return None
     k = len(h) - 1
     while k >= 0 and h[k].text in ("const", "volatile", "throw"):

@@ -458,6 +458,14 @@ def run_review(cfg: Config, args: argparse.Namespace) -> int:
         from .judgeaudit import run_audit
         run_audit(cfg, getattr(args, "jobs", 4), getattr(args, "only", ""))
         return OK
+    if getattr(args, "device_audit", False):
+        from .deviceaudit import run_device_audit
+        run_device_audit(cfg, getattr(args, "jobs", 4), getattr(args, "only", ""), getattr(args, "out", ""))
+        return OK
+    if getattr(args, "math_audit", False):
+        from .mathguard import run_math_audit
+        rows = run_math_audit(cfg, ddir, getattr(args, "compile", False))
+        return MISMATCH if any(r["verdict"] in ("float", "class-or-float") for r in rows) else OK
     if getattr(args, "agreement", False):
         from .llmreview import agreement
         agreement(ddir)
@@ -523,8 +531,18 @@ def _configure_review(p: argparse.ArgumentParser) -> None:
     p.add_argument("--audit", action="store_true", help="instead: the same rules over every exact function's current "
                    "source (as if written into an empty definition) into llm-data/judge-audit.json: the judge's false "
                    "positives on accepted code, and the answers a training export quarantines")
-    p.add_argument("--jobs", type=int, default=4, help="with --audit: units at once (default 4)")
-    p.add_argument("--only", default="", help="with --audit: units whose name contains this")
+    p.add_argument("--math-audit", action="store_true", help="instead: every stored candidate (all dates) checked for "
+                   "floating-point math regrouped or reordered and for swapped operands of unknown type, into "
+                   "candidates/math-audit.json; exit 1 if any (mathguard.py)")
+    p.add_argument("--compile", action="store_true", help="with --math-audit: settle operands of unknown type with the "
+                   "unit's compiler (a candidate on an old base that no longer compiles stays 'unchecked')")
+    p.add_argument("--device-audit", action="store_true", help="instead: every unit source under src/ listed for a "
+                   "ruling against the judge's call devices: forwarding inlines with their callers, and casts of a "
+                   "call's result to the type it already returns (compiler-confirmed, with their effect); nothing "
+                   "changed; into llm-data/device-audit.md or --out (deviceaudit.py)")
+    p.add_argument("--out", default="", help="with --device-audit: the Markdown list's path")
+    p.add_argument("--jobs", type=int, default=4, help="with --audit/--device-audit: units at once (default 4)")
+    p.add_argument("--only", default="", help="with --audit/--device-audit: units whose name contains this")
 
 
 REVIEW = Command("llm-review", "matching", "pre-review grind candidates with the judge's review (reject / needs "

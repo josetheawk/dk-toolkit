@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import os
 import subprocess
 import sys
 import tomllib
@@ -38,7 +39,8 @@ def commands(root, extra: list[str], pytest: bool) -> list[list[str]]:
 def run(cfg: Config, args: argparse.Namespace) -> int:
     code = 0
     for cmd in commands(cfg.root, args.extra, bool(importlib.util.find_spec("pytest"))):
-        code = max(code, subprocess.run(cmd, cwd=cfg.root).returncode)
+        # the tests never write the shared attempt memo of the real project (core/attempts.py)
+        code = max(code, subprocess.run(cmd, cwd=cfg.root, env={**os.environ, "DK_ATTEMPTS": "off"}).returncode)
     if code == 0:
         hint("status")
         return OK

@@ -3,7 +3,7 @@
 When the debug info and the probe compile give no type for such a local, a local that holds a call's result
 takes the callee's declared return type (from the unit's source or a header). A new local with a placeholder
 name (`t0`) that holds a call's result is named after the callee (`CARDUnmount` -> `unmount`, an address-named
-function -> `value`). Both only rewrite text; the judge still decides (tool-gaps #11).
+function -> `value`); one that holds anything else is named from that value or its type. Both only rewrite text; the judge still decides (tool-gaps #11).
 """
 
 from __future__ import annotations
@@ -97,7 +97,9 @@ def natural_name(callee: str, taken: set[str]) -> str:
 
 
 def name_placeholders(text: str, body: cbody.Stmt, old_names: set[str], placeholder) -> tuple[str, dict[str, str]]:
-    """Rename new placeholder locals that hold a call's result after the callee, inside the body only."""
+    """Rename new placeholder locals inside the body only: one that holds a call's result after the callee,
+    any other from the value it holds or its type (shapesynth.natural_name: `node->mNext` -> next, a float
+    copy -> value), never a placeholder or a name the file already uses."""
     taken = {t.text for t in cbody.tokens(text) if t.kind == "id"}
     renames: dict[str, str] = {}
     for s in cbody.statements(body):
@@ -108,10 +110,16 @@ def name_placeholders(text: str, body: cbody.Stmt, old_names: set[str], placehol
             continue                                    # one name per placeholder (several scopes may declare it)
         rest = text[s.decl.type_end:s.end]
         init = rest.split("=", 1)[1].rsplit(";", 1)[0] if "=" in rest else ""
+        if not init:                                # declared, then assigned: its first assignment's value
+            m = re.search(r"(?<![\w.>])%s\s*=(?!=)([^;]+);" % re.escape(d.name), text[s.end:body.end])
+            init = m[1] if m else ""
         callee = callee_of(init) if init else None
         if callee:
             renames[d.name] = natural_name(callee, taken)
-            taken.add(renames[d.name])
+        else:                                       # a copy, a member read, arithmetic: named from the value
+            from .shapesynth import natural_name as value_name
+            renames[d.name] = value_name(init.strip(), s.decl.base_type(text) + d.ptr, taken)
+        taken.add(renames[d.name])
     if not renames:
         return text, {}
     edits = [(t.start, t.end, renames[t.text]) for t in cbody.tokens(text, body.start, body.end)

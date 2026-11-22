@@ -236,5 +236,5 @@ def constrained_chat(client, model: str, messages: list[dict], options: dict, mo
                 "done_reason": choice.get("finish_reason"), "eval_count": r.get("usage", {}).get("completion_tokens", 0),
                 "prompt_eval_count": r.get("usage", {}).get("prompt_tokens", 0)}
     body = {"model": model, "messages": messages, "stream": False, "options": options, "keep_alive": keep_alive,
-            "format": json_schema(moves, labels, edits)}
+            "format": json_schema(moves, labels, edits), "think": False}
     return client._call("/api/chat", body)

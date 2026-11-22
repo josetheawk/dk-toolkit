@@ -60,12 +60,31 @@ UNAVAILABLE = ("no compiler oracle configured: set DK_ORACLE (or dk.toml [platfo
                "`regs --explain` (debug info) instead")
 
 
+def _from_config(raw: str, cfg) -> list[str]:
+    """dk.toml's command: a relative path word (one with a `/`, not an option) is relative to the parent of the
+    project's main checkout, so the same line works from the checkout and from every linked worktree."""
+    from ...core.sitedata import main_root
+    base = main_root(Path(cfg.root)).parent if getattr(cfg, "root", None) is not None else None
+    out = []
+    for a in shlex.split(str(raw)):
+        a = os.path.expanduser(a)
+        if base is not None and os.sep in a and not os.path.isabs(a) and not a.startswith("-"):
+            a = os.path.normpath(str(base / a))
+        out.append(a)
+    return out
+
+
 def runner(cfg) -> list[str] | None:
-    """The oracle command (argv prefix), or None when none is configured or its program is missing."""
-    raw = os.environ.get("DK_ORACLE") or (cfg.platform_options.get("oracle") if cfg is not None else None)
-    if not raw:
-        return None
-    argv = [os.path.expanduser(a) for a in shlex.split(str(raw))]
+    """The oracle command (argv prefix), or None when none is configured or its program is missing. DK_ORACLE
+    (as typed, relative to the current directory) overrides dk.toml `[platform] oracle`."""
+    env = os.environ.get("DK_ORACLE")
+    if env:
+        argv = [os.path.expanduser(a) for a in shlex.split(env)]
+    else:
+        raw = cfg.platform_options.get("oracle") if cfg is not None else None
+        if not raw:
+            return None
+        argv = _from_config(raw, cfg)
     prog = argv[-1] if argv[0].startswith("python") and len(argv) > 1 else argv[0]
     if os.sep in prog and not Path(prog).exists():
         return None
@@ -130,6 +149,55 @@ def target_colours(vals: list[Value]) -> dict[str, dict[str, int]]:
         if v.target is not None and v.target[:1] == ("r" if v.cls == "gpr" else "f") and v.target[1:].isdigit():
             out.setdefault(v.cls, {})[str(v.index)] = int(v.target[1:])
     return out
+
+
+SIMPLIFY_K = {"gpr": 29, "fpr": 32}      # simplify removes a value while its degree is below this
+
+
+def spill_picks(record: dict, cls: str, k: int | None = None) -> list[int] | None:
+    """The values simplify could not remove by degree, from a replay on the record's interference graph: each
+    time every value left has degree >= K the compiler picks one on the spill path (cost / degree, loops
+    weighted), and the order solver's degree model does not cover that pick. [] when simplify never got
+    stuck; None when the record has no graph or the replay does not follow the recorded colouring order."""
+    g = (record.get("graph") or {}).get(cls) or {}
+    order = g.get("order")
+    if not order or "adj" not in g:
+        return None
+    k = SIMPLIFY_K.get(cls, 29) if k is None else k
+    nreal = int(g.get("nreal", 0))
+    adj = {int(a): {int(b) for b in bs} for a, bs in g["adj"].items()}
+    pushes = list(reversed(order))                         # colouring pops the stack: the last pushed is first
+    deg = {n: len(adj.get(n, ())) for n in pushes if n >= nreal}
+    left, pos, picks = set(deg), 0, []
+    if len(left) != len(pushes):
+        return None
+
+    def push(x: int) -> None:
+        left.discard(x)
+        for m in adj.get(x, ()):
+            if m in left:
+                deg[m] -= 1
+
+    while left:
+        moved = True
+        while moved:
+            moved = False
+            for x in sorted(left):
+                if deg[x] < k:
+                    if pushes[pos] != x:
+                        return None
+                    pos += 1
+                    push(x)
+                    moved = True
+        if not left:
+            break
+        x = pushes[pos]
+        if x not in left:
+            return None
+        picks.append(x)
+        pos += 1
+        push(x)
+    return picks
 
 
 def solve(command: list[str], record: dict, vals: list[Value], work: Path) -> dict:

@@ -21,6 +21,9 @@ def _pct(part: int, whole: int) -> str:
     return f"{100.0 * part / whole:6.2f}%" if whole else "   n/a "
 
 
+CHECKED = "build/dk/report-checked"       # touched when ninja says the report is up to date (progress.refresh)
+
+
 def load_report(cfg: Config) -> dict[str, Any] | None:
     if not cfg.report.is_file():
         return None
@@ -37,11 +40,60 @@ def stale(cfg: Config) -> str | None:
         return None
     when, rev = proc.stdout.split()
     written = cfg.report.stat().st_mtime
+    stamp = cfg.root / CHECKED
+    if stamp.is_file():                              # a later build found nothing to rebuild: as good as rewritten
+        written = max(written, stamp.stat().st_mtime)
     if written >= int(when):
-        return None
+        newer = sources_newer(cfg, written)
+        if not newer:
+            return None
+        return (f"{cfg.rel(cfg.report)} is older than {len(newer)} source file(s) ({newer[0]}"
+                f"{', ...' if len(newer) > 1 else ''}; written {time.strftime('%H:%M', time.localtime(written))}): "
+                f"scores, open functions and their units may be stale")
     ago = int(int(when) - written)
     return (f"{cfg.rel(cfg.report)} is older than HEAD ({rev}, committed {ago // 60} min after the report was "
             f"written, {time.strftime('%H:%M', time.localtime(written))}): the numbers may be stale")
+
+
+def sources_newer(cfg: Config, written: float, limit: int = 20) -> list[str]:
+    """Source, header and config files changed after the report was written (your own edits, or a sync
+    that brought in a split unit): up to `limit` paths."""
+    out: list[str] = []
+    tops = [cfg.root / "src", cfg.root / "include"] + [cfg.root / cfg.platform_options[k] for k in ("splits", "symbols")
+                                                         if cfg.platform_options.get(k)]
+    for base in tops:
+        for path in (base.rglob("*") if base.is_dir() else [base]):
+            try:
+                if path.is_file() and path.stat().st_mtime > written:
+                    out.append(cfg.rel(path))
+                    if len(out) >= limit:
+                        return out
+            except OSError:
+                continue
+    return out
+
+
+def refresh(cfg: Config) -> tuple[str | None, str]:
+    """Rebuild the report when it is stale, so a queue never lists a function that is exact by now or
+    names the unit a function had before a split: (why it is still stale or None, what was done)."""
+    why = stale(cfg)
+    if why is None:
+        return None, ""
+    from .. import platforms
+    from .util import run_ninja
+    started = time.time()
+    prebuild = getattr(platforms.load(cfg.platform), "prebuild", None)
+    if prebuild:
+        prebuild(cfg)
+    proc = run_ninja(cfg.root, ["-k", "0", cfg.rel(cfg.report)])
+    if proc.returncode == 0:                         # up to date even when ninja had nothing to rewrite
+        stamp = cfg.root / CHECKED
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        stamp.write_text("the report was checked against the tree by ninja at this file's time\n")
+    still = stale(cfg)
+    if still is None:
+        return None, f"the report was older than the tree: rebuilt it ({time.time() - started:.0f} s)"
+    return still, f"the report could not be rebuilt (ninja exit {proc.returncode}): a unit does not compile?"
 
 
 def summary_lines(cfg: Config, categories: bool = False) -> list[str]:

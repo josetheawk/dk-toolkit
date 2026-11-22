@@ -52,7 +52,7 @@ def checks(cfg: Config, model: str | None, url: str) -> list[tuple[str, str, str
 
     from .oracle import runner
     add(runner(cfg) is not None, "compiler oracle", "DK_ORACLE / [platform] oracle",
-        "set DK_ORACLE (close --moves oracle|directed and regs --reach need it)", bad="warn")
+        "set dk.toml [platform] oracle or DK_ORACLE (close --moves oracle|directed and regs --reach need it)", bad="warn")
 
     from .objcache import store
     mismatch = store(cfg) / "MISMATCH.log"

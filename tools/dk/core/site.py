@@ -6,9 +6,14 @@
   ./dk site shots    screenshot each main view with headless Chrome into [site] shots (build/dk/site-shots)
   ./dk site stop     stop the server started by serve/open (pid in build/dk/site-serve.pid)
   ./dk site open     start `serve` in the background when nothing answers on the port, then open the browser
+  ./dk site publish  build a copy for [site] publish_base and rsync it to [site] publish (a host in publish_allow)
+  ./dk site hub      the landing page for several projects (--config FILE): one card each, --publish to send it
 
-The site shows the game's source, so it binds to 127.0.0.1 only and loads nothing from the internet.
+The site shows the game's source, so `serve` binds to 127.0.0.1 only, nothing is loaded from the internet, and
+`publish` refuses a remote host that dk.toml [site] publish_allow does not name (the owner's own network only).
 Pages: status, timeline, source browser (a page per unit), guided tours, roadmap, lessons, next steps, library.
+Two layouts from the same data: the default at the root (cube front door, block wall, memory cards, calendar, split
+source view; look from dk.toml [site.theme]) and the classic one under classic/, linked both ways from the footer.
 """
 
 from __future__ import annotations
@@ -25,13 +30,17 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 from . import sitedata as sd
 from . import sitemd
 from . import sitepages as sp
+from . import sitev2
 from .command import OK, USAGE, Command, hint
 from .config import Config
 from .progress import load_report, stale
+
+from . import sitehub
 
 ASSETS = Path(__file__).with_name("site_assets")
 ICON = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40"><rect x="2" y="2" width="36" height="36" rx="11" fill="#3b22a8"/>
@@ -191,21 +200,31 @@ class Linker:
         return link
 
 
-def build(cfg: Config, route: bool = True, out: Path | None = None) -> tuple[Path, dict]:
+def base_depth(base: str) -> int:
+    """How many folders deep a published copy sits: "/" or "" 0, "/demo/" 1, "/a/b/" 2."""
+    return len([p for p in (base or "/").split("/") if p])
+
+
+def build(cfg: Config, route: bool = True, out: Path | None = None, base: str = "") -> tuple[Path, dict]:
+    """Write the site. Every link is relative, so the same pages work at any sub-path; `base` (a published
+    copy's path on its server, e.g. "/demo/") adds the top bar's "Home" ([site] home_url) and "All projects"
+    (the base's parent: the hub) links and the published footer ([site] publish_note)."""
     t_start = time.time()
     d = gather(cfg, route)
     opts, home = d["opts"], d["home"]
+    if base:
+        sp.set_links(str(opts.get("home_url", "")), base_depth(base), str(opts.get("hub_label", "")), str(opts.get("publish_note", "")))
+    else:
+        sp.set_links()
     out = out or (cfg.root / opts["out"])
     tmp = out.with_name(out.name + ".tmp")
     if tmp.exists():
         shutil.rmtree(tmp)
-    (tmp / "assets").mkdir(parents=True)
-    (tmp / "code").mkdir()
-    (tmp / "tours").mkdir()
-    (tmp / "library").mkdir()
-    for a in sorted(ASSETS.iterdir()):
-        shutil.copyfile(a, tmp / "assets" / a.name)
-    (tmp / "assets" / "icon.svg").write_text(ICON)
+    for sub in ("", "classic/"):
+        (tmp / (sub + "assets")).mkdir(parents=True)
+        for a in sorted(ASSETS.iterdir()):
+            shutil.copyfile(a, tmp / (sub + "assets") / a.name)
+        (tmp / (sub + "assets") / "icon.svg").write_text(ICON)
 
     def write(rel_: str, text: str) -> None:
         p = tmp / rel_
@@ -307,14 +326,12 @@ def build(cfg: Config, route: bool = True, out: Path | None = None) -> tuple[Pat
     mention_docs = [(label(p, cfg, home), p, docs_text[p]) for p in sorted(docs_text)]
     mentions = sd.find_mentions(d["units"], mention_docs)
 
-    # pages
-    write("index.html", sp.status_page(d))
-    write("timeline.html", sp.timeline_page(d))
-    write("code/index.html", sp.code_index(d))
-    write("code/functions.json", sp.functions_json(d))
+    # per-unit extras shared by both layouts
+    unit_extra = {}
     for u in d["units"]:
         here = f"code/{u.slug}.html"
-        ms = [{**m, "href": pages.get(m["path"])} for m in mentions.get(u.name, [])]
+        ms = [{**m, "href": pages.get(m["path"]),
+               "html": sitemd.inline(m["text"], linker.for_doc(m["path"], here))} for m in mentions.get(u.name, [])]   # relative links: library page, else dropped
         header = None
         if u.source:
             src = Path(u.source)
@@ -323,7 +340,51 @@ def build(cfg: Config, route: bool = True, out: Path | None = None) -> tuple[Pat
                 if cand and (cfg.root / cand).is_file():
                     header = (str(cand), (cfg.root / cand).read_text(errors="replace"))
                     break
-        write(here, sp.unit_page(d, u, texts.get(u.name), header, ms, tour_links.get(here, [])))
+        unit_extra[u.name] = {"text": texts.get(u.name), "header": header, "mentions": ms, "tours": tour_links.get(here, [])}
+    theme = sitev2.theme_of(opts)
+    groups, gof = sitev2.make_groups(d, theme)
+    ctx = SimpleNamespace(
+        d=d, cfg=cfg, tours=tours, story=story, linker=linker, pages=pages, docs_text=docs_text, lib_sections=lib_sections,
+        experiments=experiments, systems_tour=systems_tour, unit_extra=unit_extra, theme=theme, theme_css=sitev2.theme_css(theme),
+        groups=groups, gof=gof, tag=str(theme.get("tag") or d["game_id"]),
+        tour_title=d["tour_for_system"], tour_page={s_: f"tours/{t_}.html" for s_, t_ in systems_tour.items() if t_ in titles},
+        relpath=lambda p: os.path.relpath(p, cfg.root), label=lambda p: label(p, cfg, home))
+
+    # the default layout at the root, the classic one under classic/ (same data, same page names)
+    sitev2.render_site(ctx, write)
+    if base:
+        sp.set_links(str(opts.get("home_url", "")), base_depth(base) + 1, str(opts.get("hub_label", "")), str(opts.get("publish_note", "")), alt=True)
+    else:
+        sp.set_links(alt=True)
+    classic_write(ctx, lambda r, t: write("classic/" + r, t), sources)
+
+    if out.exists():
+        old = out.with_name(out.name + ".old")
+        if old.exists():
+            shutil.rmtree(old)
+        out.rename(old)
+        tmp.rename(out)
+        shutil.rmtree(old)
+    else:
+        tmp.rename(out)
+    stats = {"units": len(d["units"]), "pages": sum(1 for _ in out.rglob("*.html")), "tours": len(tours),
+             "docs": len(pages), "events": len(d["events"]), "seconds": round(time.time() - t_start, 1)}
+    return out, stats
+
+
+def classic_write(ctx, write, sources) -> None:
+    """The classic layout: the original pages, written under classic/ with the same data."""
+    d, tours, story, linker, pages = ctx.d, ctx.tours, ctx.story, ctx.linker, ctx.pages
+    docs_text, lib_sections, experiments, systems_tour = ctx.docs_text, ctx.lib_sections, ctx.experiments, ctx.systems_tour
+    cfg, label_ = ctx.cfg, ctx.label
+    import re as _re
+    write("index.html", sp.status_page(d))
+    write("timeline.html", sp.timeline_page(d))
+    write("code/index.html", sp.code_index(d))
+    write("code/functions.json", sp.functions_json(d))
+    for u in d["units"]:
+        x = ctx.unit_extra[u.name]
+        write(f"code/{u.slug}.html", sp.unit_page(d, u, x["text"], x["header"], x["mentions"], x["tours"]))
     write("tours/index.html", sp.tours_index(d, tours))
     for t in tours:
         here = f"tours/{t['slug']}.html"
@@ -356,20 +417,8 @@ def build(cfg: Config, route: bool = True, out: Path | None = None) -> tuple[Pat
         text = docs_text[p]
         h, toc = sitemd.render(_re.sub(r"(?m)^#\s+.*$", "", text, count=1), linker.for_doc(p, page_))
         write(page_, sp.doc_page(d, page_, sitemd.first_heading(text) or p.stem, "Library", h, toc, "library/index.html",
-                                 source=label(p, cfg, home)))
+                                 source=label_(p)))
 
-    if out.exists():
-        old = out.with_name(out.name + ".old")
-        if old.exists():
-            shutil.rmtree(old)
-        out.rename(old)
-        tmp.rename(out)
-        shutil.rmtree(old)
-    else:
-        tmp.rename(out)
-    stats = {"units": len(d["units"]), "pages": sum(1 for _ in out.rglob("*.html")), "tours": len(tours),
-             "docs": len(pages), "events": len(d["events"]), "seconds": round(time.time() - t_start, 1)}
-    return out, stats
 
 
 # ---- serve -------------------------------------------------------------------------------------------------
@@ -430,12 +479,13 @@ def serve(cfg: Config, port: int, watch: bool, rebuild: bool, route: bool) -> in
     return OK
 
 
-SHOTS = [("status", "index.html", 1300, 2600), ("status-dark", "index.html?theme=dark", 1300, 2600),
+SHOTS = [("cube", "index.html?still", 1300, 900), ("wall", "progress.html", 1300, 1200), ("systems", "systems.html", 1300, 1000),
+         ("work", "work.html", 1300, 1000), ("classic", "classic/index.html", 1300, 2600), ("status-dark", "classic/index.html?theme=dark", 1300, 2600),
          ("timeline", "timeline.html", 1300, 2400), ("source-index", "code/index.html", 1300, 1800),
          ("unit", "code/{unit}.html", 1300, 3000), ("unit-dark", "code/{unit}.html?theme=dark", 1300, 3000),
          ("tour", "tours/{tour}.html", 1300, 2600), ("roadmap", "ideas.html", 1300, 2400), ("lessons", "failures.html", 1300, 2600),
          ("next", "future.html", 1300, 2400), ("library", "library/index.html", 1300, 2000),
-         ("phone-status", "index.html", 390, 2400), ("phone-unit", "code/{unit}.html?theme=dark", 390, 2400)]
+         ("phone-status", "progress.html", 390, 2400), ("phone-unit", "code/{unit}.html?theme=dark", 390, 2400)]
 
 
 def shots(cfg: Config, port: int, unit: str, tour: str) -> int:
@@ -466,7 +516,15 @@ def run(cfg: Config, args: argparse.Namespace) -> int:
     opts = sd.site_options(cfg)
     port = args.port or int(opts["port"])
     route = not args.no_route
+    if args.action == "publish":
+        return sitehub.publish(cfg, build, args.target, args.base, args.if_changed, args.dry_run, route)
+    if args.action == "hub":
+        return sitehub.hub(cfg, args.config, args.out, args.publish, args.if_changed, args.refresh, args.dry_run)
     if args.action == "build":
+        if args.base:
+            out, stats = build(cfg, route, cfg.root / sd.site_options(cfg)["publish_out"], args.base)
+            print(f"wrote {cfg.rel(out)} for {args.base}: {stats['pages']} pages")
+            return OK
         out, stats = build(cfg, route)
         print(f"wrote {cfg.rel(out)}: {stats['pages']} pages ({stats['units']} units, {stats['tours']} tours, "
               f"{stats['docs']} docs, {stats['events']} events) in {stats['seconds']} s")
@@ -508,7 +566,20 @@ def run(cfg: Config, args: argparse.Namespace) -> int:
 
 
 def configure(p: argparse.ArgumentParser) -> None:
-    p.add_argument("action", choices=["build", "serve", "open", "stop", "shots"])
+    p.add_argument("action", choices=["build", "serve", "open", "stop", "shots", "publish", "hub"])
+    p.add_argument("--base", default="", help="build/publish: the copy's path on its server, e.g. /demo/ (adds Home and All-projects links; "
+                   "build writes it to [site] publish_out). publish default: [site] publish_base, else the target's last folder")
+    p.add_argument("--target", default="", help="publish: rsync target, default dk.toml [site] publish (host:/path/ or a local folder); "
+                   "a remote host must match [site] publish_allow")
+    p.add_argument("--if-changed", action="store_true", help="publish/hub: do nothing when HEAD, the report and the content "
+                   "(hub: every project's numbers) are what the last publish sent")
+    p.add_argument("--dry-run", action="store_true", help="publish/hub: build, print the rsync command, send nothing")
+    p.add_argument("--config", default="", help="hub: the hub file (TOML: title, publish, publish_allow, home_url, [[project]] title/root/path)")
+    p.add_argument("--out", default="", help="hub: folder for the landing page (default build/dk/hub)")
+    p.add_argument("--publish", nargs="?", const="config", default="", help="hub: rsync the landing page to TARGET "
+                   "(no value: the hub file's publish)")
+    p.add_argument("--refresh", action="store_true", help="hub: first run `dk site publish --if-changed` in every project "
+                   "whose dk.toml has [site] publish")
     p.add_argument("--port", type=int, default=0, help="default: dk.toml [site] port (8003)")
     p.add_argument("--no-route", action="store_true", help="skip `dk route --json` (blocker classes; ~8 s)")
     p.add_argument("--no-watch", action="store_true", help="serve: do not rebuild when HEAD, the report or the content change")
@@ -519,4 +590,5 @@ def configure(p: argparse.ArgumentParser) -> None:
     p.add_argument("--no-browser", action="store_true", help="open: start the server and print the URL only")
 
 
-COMMAND = Command("site", "docs", "local status website: build / serve on 127.0.0.1 / open", run, configure)
+COMMAND = Command("site", "docs", "status website: build / serve on 127.0.0.1 / open / publish to the home network / hub page",
+                  run, configure)

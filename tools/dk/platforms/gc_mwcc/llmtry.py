@@ -90,6 +90,9 @@ VIEW_OF = {8: 7}                    # a version whose stored view (m2c, decls, n
 DEFAULT_EXAMPLES = 4                # retrieval examples in the prompt. v6 with 4, paired on 47 held-out functions
                                     # (2026-11-02, the LLM plan P1): 11 exact vs v5's 6, best +18.6 points
 
+RICH_FORMAT = ("The block holds one function definition only: no #include, no class or struct declarations, "
+               "no helper functions, no globals. Follow the style of the unit's matched functions shown above.")
+
 HINTS = (
     "",
     "Try a different control-flow shape (if/else chain vs switch, early return vs nesting, loop form).",
@@ -607,6 +610,8 @@ class Context:
     notes: str = ""                 # v6: what this function's asm and draft need (operator new, vtables, arrays)
     examples: str = ""              # retrieval: similar exact functions (asm -> source)
     context: str = ""               # v7: declarations from other headers (llmdecls.context), merged before decls
+    siblings: str = ""              # --context rich: the unit's exact functions (same class, nearest address) as examples
+    rich: bool = False              # --context rich: the m2c draft always shown, one-definition output contract
 
 
 def score_text(pct: float) -> str:
@@ -620,6 +625,8 @@ def build_messages(ctx: Context, best_code: str, best_pct: float, best_rows: lis
                    failed: tuple[str, str] | None = None) -> list[dict]:
     """System: the rules. User: asm, declarations, draft, current/best definition and its diff."""
     parts = [ctx.examples] if ctx.examples else []
+    if ctx.siblings:
+        parts.append(ctx.siblings)
     if ing.asm and ctx.asm:
         parts.append(f"## Target assembly of {ctx.name}\n```\n{ctx.asm}\n```")
     decls = ctx.decls
@@ -628,7 +635,7 @@ def build_messages(ctx: Context, best_code: str, best_pct: float, best_rows: lis
         decls = merge(ctx.context, decls)
     if ing.decls and decls:
         parts.append(f"## Declarations in scope (the unit's source, bodies cut)\n```cpp\n{decls}```")
-    use_m2c = ctx.m2c and (ing.m2c == "always" or (ing.m2c == "auto" and not ctx.current))
+    use_m2c = ctx.m2c and (ing.m2c == "always" or (ing.m2c == "auto" and (ctx.rich or not ctx.current)))
     if use_m2c:
         parts.append(f"## Machine draft (m2c: types and names are guesses)\n```c\n{ctx.m2c.strip()}\n```")
     if best_code:
@@ -650,7 +657,8 @@ def build_messages(ctx: Context, best_code: str, best_pct: float, best_rows: lis
     if hint_text:
         parts.append(hint_text)
     parts.append(("Rewrite the definition so it compiles to the target exactly. " if best_code else
-                  "Write the definition so it compiles to the target exactly. ") + FORMAT.format(name=ctx.name))
+                  "Write the definition so it compiles to the target exactly. ") + FORMAT.format(name=ctx.name)
+                 + (" " + RICH_FORMAT if ctx.rich else ""))
     return [{"role": "system", "content": RULES}, {"role": "user", "content": "\n\n".join(parts)}]
 
 
@@ -722,6 +730,7 @@ class Settings:
     tool_block: bool = False        # lorafix.tool_block: a structured TOOLS line (score, diff rows, hints) in every prompt
     tool_hints: tuple = ()          # validated rule:/xform:/region: tokens (lorafix.HINT_RE)
     rank: str = "fuzzy"             # which attempt feeds the next round: "shape" (shape-equal first) or "fuzzy" (score)
+    context: str = "plain"          # "rich": llmrich's sibling examples, v7 declarations, draft always (prepare)
 
     def prefilled(self) -> bool:
         return self.prefill and self.think is False
@@ -747,6 +756,8 @@ class Outcome:
     exact_code: str = ""            # judged exact and faithful
     exact_text: str = ""            # the whole source with it
     attempts: int = 0
+    draft_pct: float = -1.0         # the best compiling, device-free variant of this run (even below the start)
+    draft_text: str = ""            # the whole source with it (a starting point for dk close --source)
 
 
 def search(ctx: Context, start_code: str, start_pct: float, start_rows: list[str], evaluate, client: Ollama,
@@ -869,6 +880,8 @@ def search(ctx: Context, start_code: str, start_pct: float, start_rows: list[str
                         if getattr(st, "repair", False) else ""
                     failed = (row["variant"], res.get("error", "") + (f"\nNote: {note}" if note else ""))
                 if res.get("compiled") and not res.get("devices"):
+                    if pct > out.draft_pct and res.get("text"):
+                        out.draft_pct, out.draft_text = pct, res["text"]
                     if tree and "duplicate_of" not in row:
                         beam.append(llmsearch.Node(f"r{r}v{row['k']}", row["variant"], pct, res.get("rows", []),
                                                    llmsearch.node_key(res), 1000 * r + row["k"]))
@@ -1038,16 +1051,20 @@ def asm_entries(cfg: Config) -> dict:
 
 def prepare(cfg: Config, unit_query: str, symbol: str, src_text: str | None = None, decl_budget: int = 8000,
             m2c: bool = True, trim: bool = True, clean: bool = True, blank: bool = False, version: int = PROMPT_VERSION,
-            retrieval=None, examples: int = 0):
+            retrieval=None, examples: int = 0, rich: bool = False):
     """(unit, source path, src, span, locate, Context) for one function. `src_text` replaces the
     unit's source (a benchmark's frozen copy). `trim`: declarations cut to what the function uses;
     `clean`: the m2c draft's types mapped to ones the unit can see. `blank`: the definition is the
     answer (a held-out exact function): the prompt shows it as unwritten and nothing is taken from it.
     `version` 6: field names in the draft and notes (v6_draft, unit_notes); 7: also llmdecls' context. `retrieval` (a
-    retrieval.Index) with `examples` > 0: that many similar exact functions first."""
+    retrieval.Index) with `examples` > 0: that many similar exact functions first. `rich` (--context rich):
+    at least v7's declarations, the unit's exact sibling functions as worked examples (llmrich), the m2c
+    draft beside the current definition, and the one-definition output contract."""
     from .demangle import demangle
     from .matching import resolve_unit
     from .trycmd import locate_target
+    if rich:
+        version = max(version, 7)
     unit = resolve_unit(cfg, unit_query)
     source = cfg.root / unit["metadata"]["source_path"]
     src = src_text if src_text is not None else source.read_text()
@@ -1090,6 +1107,10 @@ def prepare(cfg: Config, unit_query: str, symbol: str, src_text: str | None = No
         ctx.asm = annotated_asm(cfg, unit, src, symbol, ctx.asm, index, layouts[0] if layouts else None)
     if version >= 6:
         ctx.notes = unit_notes(entry, draft, visible)
+    if rich:
+        from . import llmrich
+        ctx.rich = True
+        ctx.siblings = llmrich.unit_siblings(cfg, unit, src, symbol)
     if retrieval is not None and examples > 0:
         from .retrieval import compiler_of, render
         size = sum(1 for line in ctx.asm.splitlines() if re.match(r"^\s*[0-9A-F]+  \S", line)) * 4
@@ -1197,7 +1218,8 @@ def _settings_from(args: argparse.Namespace) -> Settings:
                     Ingredients(not args.no_asm, not args.no_decls, not args.no_diff, args.m2c), not args.no_hints,
                     not args.no_prefill, args.min_p, args.prompt, args.examples, diag=getattr(args, "diag", False),
                     repair=bool(getattr(args, "repair", False)), rank=getattr(args, "rank", None) or "fuzzy",
-                    tool_block=bool(getattr(args, "tool_block", False)), tool_hints=tuple(getattr(args, "tool_hint", None) or ()))
+                    tool_block=bool(getattr(args, "tool_block", False)), tool_hints=tuple(getattr(args, "tool_hint", None) or ()),
+                    context=getattr(args, "context", None) or "plain")
 
 
 def retrieval_for(cfg: Config, st: Settings, rev: str = "HEAD"):
@@ -1220,7 +1242,8 @@ def run_one(cfg: Config, args: argparse.Namespace) -> int:
     try:
         unit, source, src, span, locate, ctx = prepare(cfg, args.unit, args.function, trim=not args.full_decls,
                                                        clean=not args.raw_draft, version=st.prompt,
-                                                       retrieval=retrieval_for(cfg, st), examples=st.examples)
+                                                       retrieval=retrieval_for(cfg, st), examples=st.examples,
+                                                       rich=st.context == "rich")
     except Exception as e:                          # MatchError, missing asm
         print(f"error: {e}")
         return USAGE
@@ -1240,7 +1263,8 @@ def run_one(cfg: Config, args: argparse.Namespace) -> int:
          "prompt_version": st.prompt, "examples": st.examples, "decls": "full" if args.full_decls else "trimmed",
          "draft": "raw" if args.raw_draft else "clean",
          "rounds": st.rounds, "ingredients": st.ing.tag(), "unit": unit["name"], "function": args.function,
-         "repair": st.repair, "rank": st.rank, "reach": scorer.reach is not None, **search_tag(st)})
+         "repair": st.repair, "rank": st.rank, "reach": scorer.reach is not None, "context": st.context,
+         "context_chars": len(ctx.siblings), **search_tag(st)})
     print(f"{args.function}: now {start:.2f}%" + ("" if ctx.current else " (not written)")
           + f"; {st.model}, {st.n} x {st.rounds}, think {args.think}")
     try:
@@ -1250,6 +1274,9 @@ def run_one(cfg: Config, args: argparse.Namespace) -> int:
         log({"kind": "loaded", "models": client.loaded()})
         fh.close()
     print(f"best {out.best:.2f}% (was {out.start:.2f}%), {out.attempts} attempts; log {cfg.rel(path)}")
+    if getattr(args, "out", None) and out.draft_text:
+        Path(args.out).write_text(out.draft_text)
+        print(f"  best draft ({out.draft_pct:.2f}%) as the whole unit source: {args.out}")
     if out.exact_code:
         print("EXACT and judged faithful:\n" + out.exact_code)
         if args.apply:
@@ -1325,6 +1352,10 @@ def _model_args(p: argparse.ArgumentParser, n: int = 8, rounds: int = 2, model: 
                    help=f"prompt template version (default {PROMPT_VERSION}; 6: field names in the draft, notes; "
                         "7: v6 + the declarations of base classes, touched types and callees from other headers; "
                         "8: v7 + the target asm annotated with members, globals, calls and literals)")
+    p.add_argument("--context", choices=("plain", "rich"), default="plain", help="rich: also the unit's exact "
+                   "sibling functions (same class first, then nearest address; about 2.5k tokens), the v7 declarations "
+                   "from the included headers, the m2c draft even beside a current definition, and a one-definition "
+                   "output contract")
     p.add_argument("--examples", type=int, default=DEFAULT_EXAMPLES, help="retrieval: K similar exact functions (asm "
                    f"and source) first in the prompt, about 2.7k tokens at most (default {DEFAULT_EXAMPLES}; 0: off)")
     from .llmsearch import add_args
@@ -1337,6 +1368,8 @@ def _configure_try(p: argparse.ArgumentParser) -> None:
     _model_args(p)
     p.set_defaults(repair=True, rank="shape")
     p.add_argument("--apply", action="store_true", help="write an exact variant the judge accepts (no device)")
+    p.add_argument("--out", default="", help="write the best compiling variant's whole unit source here (even "
+                   "below the start: a starting point for `dk close --source`)")
 
 
 TRY = Command("llm-try", "matching", "ask a local model (Ollama) for N definitions of a function over R rounds, "

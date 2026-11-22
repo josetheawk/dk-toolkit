@@ -60,6 +60,22 @@ class EditsTest(unittest.TestCase):
         self.assertFalse(inlinecost.named("fn_80001234__5ClassFv", "fn_80001238"))
 
 
+class ReferenceTest(unittest.TestCase):
+    """A branch to the callee is a call; any other relocation naming it is its address (a function pointer)."""
+
+    def elf(self, relocs):
+        from types import SimpleNamespace
+        fn = SimpleNamespace(relocs=[SimpleNamespace(type=t, symbol=s) for t, s in relocs])
+        return SimpleNamespace(functions=lambda: {"caller__Fv": fn})
+
+    def test_call_address_none_and_missing_caller(self):
+        self.assertEqual(inlinecost.reference(self.elf([(10, "callee__Fi")]), "caller__Fv", "callee__Fi"), "call")
+        self.assertEqual(inlinecost.reference(self.elf([(6, "callee__Fi"), (4, "callee__Fi")]), "caller__Fv", "callee__Fi"), "address")
+        self.assertEqual(inlinecost.reference(self.elf([(6, "callee__Fi"), (10, "callee__Fi")]), "caller__Fv", "callee__Fi"), "call")
+        self.assertEqual(inlinecost.reference(self.elf([(10, "other__Fv")]), "caller__Fv", "callee__Fi"), "")
+        self.assertIsNone(inlinecost.reference(self.elf([]), "nobody__Fv", "callee__Fi"))
+
+
 @unittest.skipUnless(have("GC/1.3") and have("GC/1.3.2"), "needs the project's compilers (./dk setup and a build)")
 class MeasureTest(unittest.TestCase):
     def test_slack_of_an_inlined_callee(self):
@@ -99,6 +115,27 @@ def check(callee="callee", rnd=0, explicit=False, auto=True, est=None, cap=512, 
 
 class ExplainTest(unittest.TestCase):
     """The rule's verdicts from an oracle document (synthetic numbers)."""
+
+    def test_a_function_pointer_is_not_a_call_nobody_judged(self):
+        # the callee is only passed as a callback (with or without a cast around it): nothing to inline
+        got = inlinecost.explain(doc([]), "caller", "callee", ours="address")
+        self.assertEqual(got, [inlinecost.ADDRESS_TAKEN])
+        self.assertIn("no call to inline", got[0])
+
+    def test_a_real_call_the_compiler_recorded_no_decision_for(self):
+        got = inlinecost.explain(doc([]), "caller", "callee", ours="call", after=True)
+        self.assertIn("ours calls it, but the compiler recorded no inline decision", got[0])
+        self.assertIn("its body comes after the caller", got[0])
+        got = inlinecost.explain(doc([]), "caller", "callee", ours="call", after=False)
+        self.assertIn("does not see as a plain call", got[0])
+        self.assertIn("never judged", inlinecost.explain(doc([]), "caller", "callee")[0])      # nothing known: as before
+
+    def test_a_candidate_written_after_its_caller_says_so(self):
+        small = [{"name": "callee", "link": "", "obj": 2, "stmts": 4, "locals": 0}]
+        got = inlinecost.explain(doc([check()], small), "caller", "callee", ours="call", after=True)
+        self.assertIn("not inlined: its body comes after the caller", got[0])
+        got = inlinecost.explain(doc([check()], small), "caller", "callee", ours="call", after=False)
+        self.assertIn("so something else refused it", got[0])
 
     def test_inlined_auto_gives_both_slacks(self):
         got = inlinecost.explain(doc([check(est=40)], [{"name": "callee", "link": "", "obj": 2, "stmts": 12, "locals": 0}]),

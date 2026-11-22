@@ -395,6 +395,10 @@ def judge(before_src: str, after_src: str, before_body: cbody.Stmt | None, after
     v = Verdict()
     if before is not None and after is not None:
         v.reasons += unit_reasons(before, after, function)
+        for name, _b, _a in called_edits(before_src, after_src, function):    # an edited callee compiled on its
+            for f in after.functions:                                         # own must stay (or become) exact
+                if f.name != function and (f.name == name or f.name.startswith(name + "__")) and f.percent != 100.0:
+                    v.reasons.append(f"edited called function {name} is at {f.percent:.2f}%, not exact")
     if proof is not None and getattr(proof, "judged", True) and not proof.ok:
         v.reasons.append(f"hand-linked, it differs from the original: {proof.detail}")
     v.reasons += source_reasons(before_src, after_src, forbidden)
@@ -407,6 +411,11 @@ def judge(before_src: str, after_src: str, before_body: cbody.Stmt | None, after
                                       parameters(after_src, span) if span else None)
         if offset_casts(after_src, after_body) > offset_casts(before_src, before_body):
             v.reasons.append("hard-coded offset cast")
+        from .mathguard import reasons as math_reasons     # float math regrouped, class operands swapped
+        v.reasons += math_reasons(before_src, before_body, after_src, after_body, probe)
+        v.reasons += rerouted_calls(before_src, before_body, after_src, after_body)
+        if probe is None:                                   # with a compiler, same_type_casts settles every cast
+            v.reasons += call_casts_by_text(before_src, before_body, after_src, after_body)
     if probe is not None:
         b_body, a_body, _ = bodies(before_src, after_src, function)
         if a_body is not None:
@@ -450,6 +459,98 @@ def added_casts(before_src: str, before_body: cbody.Stmt, after_src: str, after_
     return out
 
 
+def _unparen(e: cbody.Expr) -> cbody.Expr:
+    while e.kind == "paren":
+        e = e.kids[0]
+    return e
+
+
+def call_casts_by_text(before_src: str, before_body: cbody.Stmt, after_src: str, after_body: cbody.Stmt) -> list[str]:
+    """Without a compiler: added casts on a call of a plain function whose prototype or definition in the
+    file returns exactly the cast's type (`(T*)f(a)` where `T* f(A)`). A method's or a header's return type
+    is not visible here: the compiler probe (`same_type_casts`) settles those."""
+    from .sourcemoves import prototype
+    out = []
+    for e in added_casts(before_src, before_body, after_src, after_body):
+        call = _unparen(e.kids[0])
+        if call.kind != "call" or call.kids[0].kind != "name":
+            continue
+        got = prototype(after_src, after_src[call.kids[0].start:call.kids[0].end], len(after_src))
+        typ = _norm(after_src[e.type_span[0]:e.type_span[1]])
+        if got is not None and _norm(got[0]) == typ:
+            out.append(f"cast of a call's result to the type the call already returns ({typ})"
+                       f"{' '.join(after_src[call.start:call.end].split())[:60]}")
+    return out
+
+
+def forwarding_inlines(src: str) -> dict[str, str]:
+    """inline function -> the callee it forwards to: its body is one call (returned or not) whose
+    arguments are exactly its parameters, in order, and it has at least one. Such a wrapper computes
+    nothing: routing a call through it only changes where the compiler keeps the values."""
+    out: dict[str, str] = {}
+    for f in cbody.functions(src):
+        head = src[f.head_start:f.open]
+        if not re.search(r"\binline\b", head):
+            continue
+        try:
+            body = cbody.parse_body(src, f.open, cbody.type_names(src))
+        except cbody.ParseError:
+            continue
+        kids = [k for k in body.kids if k.kind != "empty"]
+        if len(kids) != 1 or kids[0].kind not in ("return", "expr") or kids[0].expr is None:
+            continue
+        call = _unparen(kids[0].expr)
+        if call.kind != "call":
+            continue
+        params = list(parameters(src, (f.head_start, f.close + 1)))
+        args = [src[a.start:a.end].strip() for a in call.kids[1:]]
+        if params and args == params:
+            out[f.name.split("::")[-1]] = " ".join(src[call.kids[0].start:call.kids[0].end].split())
+    return out
+
+
+def _calls_of(src: str, body: cbody.Stmt | None, name: str) -> int:
+    if body is None:
+        return 0
+    n = 0
+    for s in cbody.statements(body):
+        for top in cbody.statement_exprs(s):
+            for e in cbody.expressions(top):
+                if e.kind == "call" and e.kids and src[e.kids[0].start:e.kids[0].end].split("::")[-1].strip() == name:
+                    n += 1
+    return n
+
+
+def rerouted_calls(before_src: str, before_body: cbody.Stmt | None, after_src: str, after_body: cbody.Stmt | None) -> list[str]:
+    """Calls the candidate routes through a forwarding inline of the file (new or already there)."""
+    if after_body is None or "inline" not in after_src:
+        return []
+    out = []
+    for wrapper, callee in forwarding_inlines(after_src).items():
+        n = _calls_of(after_src, after_body, wrapper) - _calls_of(before_src, before_body, wrapper)
+        if n > 0:
+            out.append(f"routes {n} call(s) of {callee} through the forwarding inline {wrapper} "
+                       f"(it only passes its parameters on)")
+    return out
+
+
+def screen(before_src: str, after_src: str, symbol: str) -> list[str]:
+    """The judge's reasons that need no compile and hold for a search state that is not final (close's best
+    state is never one of these): a call routed through a forwarding inline, a call's result cast to its own
+    declared type, floating-point math regrouped. Not the gates: a search state may still carry what the
+    final check writes out (a `__typeof__` local gets its real type there)."""
+    try:
+        b_body, a_body, _ = bodies(before_src, after_src, symbol)
+    except (cbody.ParseError, RecursionError):
+        return []
+    if a_body is None:
+        return []
+    out = rerouted_calls(before_src, b_body, after_src, a_body)
+    out += call_casts_by_text(before_src, b_body, after_src, a_body)
+    from .mathguard import reasons as math_reasons
+    return out + math_reasons(before_src, b_body, after_src, a_body)
+
+
 def same_type_probe(src: str, e: cbody.Expr) -> str | None:
     """src with the cast `(T)x` wrapped in an unevaluated check that compiles only when x already
     has type T: `(sizeof(*(T**)0 = (__typeof__(x)*)0), (T)x)` (a T** takes no other pointer type
@@ -482,6 +583,9 @@ def same_type_casts(before_src: str, before_body: cbody.Stmt, after_src: str, af
             continue
         what = (f"({' '.join(after_src[e.type_span[0]:e.type_span[1]].split())})"
                 f"{' '.join(after_src[e.kids[0].start:e.kids[0].end].split())[:60]}")
+        if _unparen(e.kids[0]).kind == "call":          # a no-op whatever it does to the code: it only steers
+            reject.append(f"cast of a call's result to the type the call already returns {what}")
+            continue
         bare = probe(cbody.apply_edits(after_src, [(e.start, e.end, f"({after_src[e.kids[0].start:e.kids[0].end]})")]))
         if bare != base:
             reject.append(f"cast to its own type changes the code {what}")
@@ -596,6 +700,7 @@ _DECL_LINE = re.compile(r"^\s*(?:(?:extern|static|typedef|struct|class|enum|unio
                         r"[\w:<>,\s\*&\[\]()]*;\s*(?://.*)?$|^\s*(?:public|private|protected)\s*:\s*$|^\s*[{}];?\s*$")
 
 
+_EMPTY_CTOR = re.compile(r"^\s*([A-Za-z_]\w*)\s*\(\s*\)\s*\{\s*\}\s*$")
 _BYTE_PTR = re.compile(r"(?:const)?(?:(?:unsigned|signed)?char|u8|s8)\*")
 
 
@@ -828,6 +933,29 @@ def exact_review(before_src: str, after_src: str, symbol: str, forbidden: list[t
     return blocking, category, reject + judgment
 
 
+def called_edits(before_src: str, after_src: str, symbol: str) -> list[tuple[str, tuple[int, int], tuple[int, int]]]:
+    """Functions of the file the target calls (by name) whose definition text changed: (name, span before, span
+    after). Only names with one definition in both versions count."""
+    from .trycmd import definition
+    span = definition(after_src, symbol)
+    if span is None:
+        return []
+    called = set(re.findall(r"\b([A-Za-z_]\w*)\s*\(", after_src[after_src.find("{", span[0]):span[1]]))
+    def spans(src: str) -> dict[str, list[tuple[int, int]]]:
+        out: dict[str, list[tuple[int, int]]] = {}
+        for f in cbody.functions(src):
+            out.setdefault(f.name.split("::")[-1], []).append((f.head_start, f.close + 1))
+        return out
+    b, a = spans(before_src), spans(after_src)
+    out = []
+    for n in sorted(called):
+        if len(b.get(n, [])) == 1 and len(a.get(n, [])) == 1 and (b[n][0] != span and a[n][0] != span):
+            (bl, bh), (al, ah) = b[n][0], a[n][0]
+            if before_src[bl:bh].split() != after_src[al:ah].split():
+                out.append((n, b[n][0], a[n][0]))
+    return out
+
+
 def review_split(before_src: str, after_src: str, symbol: str, forbidden: list[tuple[str, re.Pattern]] = (),
                  probe=None) -> tuple[list[str], list[str]]:
     """Pre-review of a candidate that is already exact and judged: (category, flags). The judge's
@@ -849,10 +977,19 @@ def review_split(before_src: str, after_src: str, symbol: str, forbidden: list[t
         return reject + [f"{symbol}: no single definition in the candidate"], []
     b_def = before_src[b_span[0]:b_span[1]] if b_span else ""
     a_def = after_src[a_span[0]:a_span[1]]
-    b_out = before_src[:b_span[0]] + before_src[b_span[1]:] if b_span else before_src
+    # the functions the target calls: an edit inside one is shown to the reviewer (judge() holds each to exact
+    # when it is compiled on its own; an inline one is checked by the exact target it is expanded into)
+    edited = called_edits(before_src, after_src, symbol)
+    if edited:
+        judgment.append(f"edits inside the called function(s) {', '.join(n for n, _, _ in edited)}")
+    b_cuts = sorted(([b_span] if b_span else []) + [b for _, b, _ in edited])
+    b_out, last = "", 0
+    for lo, hi in b_cuts:
+        b_out, last = b_out + before_src[last:lo], max(last, hi)
+    b_out += before_src[last:]
     # outside the definition: new functions, then every other changed line
     have = {f.name for f in cbody.functions(before_src)}
-    cuts = [a_span]
+    cuts = [a_span] + [a for _, _, a in edited]
     for f in cbody.functions(after_src):
         if f.name in have or (f.head_start, f.close + 1) == a_span:
             continue
@@ -880,6 +1017,13 @@ def review_split(before_src: str, after_src: str, symbol: str, forbidden: list[t
         if gone and len(gone) == len(rest):
             judgment.append(f"inline helper rewritten as a macro ({', '.join(sorted(macro_names))})")
             rest = []
+        # an empty default constructor added to a class (close's decl-slot-order declares class locals before
+        # filling them): no code of its own, shown to the reviewer
+        ctors = [x for x in rest if _EMPTY_CTOR.match(x) and x in after_src.splitlines()
+                 and x not in before_src.splitlines()]
+        if ctors:
+            judgment.append(f"empty default constructor added ({', '.join(_EMPTY_CTOR.match(x).group(1) for x in ctors)})")
+            rest = [x for x in rest if x not in ctors]
         if rest and all(_DECL_LINE.match(x) for x in rest):
             judgment.append(f"declaration edits outside the function ({len(rest)} lines)")
         elif rest:
@@ -907,6 +1051,9 @@ def review_split(before_src: str, after_src: str, symbol: str, forbidden: list[t
         judgment += integer_casts(before_src if b_body is not None else "{}", b_body if b_body is not None else empty,
                                   after_src, a_body, parameters(after_src, a_span))
         judgment += copied_inlines(before_src, after_src, symbol)
+        if b_body is not None:                      # calls added or dropped, dependent statements swapped
+            from ...core.behaviour import flags as behaviour_flags
+            judgment += behaviour_flags(before_src, b_body, after_src, a_body, parameters(after_src, a_span))
         if probe is not None:
             bad, odd = same_type_casts(before_src if b_body is not None else "{}", b_body if b_body is not None else empty,
                                        after_src, a_body, probe)

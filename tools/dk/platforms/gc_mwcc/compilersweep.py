@@ -150,7 +150,8 @@ def _compile(cfg, unit: dict, command: str, v: Variant, base_lang: str = "c++") 
         ok, text = proc.returncode == 0, proc.stdout + proc.stderr
         objs = list(work.glob("*.o"))
         if not ok or not objs:
-            v.error = (text.strip().splitlines() or ["compile error"])[-1][:120]
+            from .matching import compile_errors
+            v.error = compile_errors(text, 1)[0][:160]
             return v
         try:
             v.score = score(cfg, unit["name"], cfg.root / unit["target_path"], objs[0])

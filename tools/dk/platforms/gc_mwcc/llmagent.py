@@ -549,6 +549,7 @@ class Settings:
     render: str = "harness"     # harness: build_prompt with the oracle; sft: rlgate.render (T40 SFT data's form)
     menu: int = 0               # > 0: the legal-move menu in the state, at most this many moves (llmmenu.py)
     grammar: bool = True        # with the menu: the reply constrained to it (Ollama format / llama-server GBNF)
+    think: bool | None = False  # Qwen3-style thinking; off by default (on, it can spend num_predict and leave no reply)
 
     def options(self, seed: int) -> dict:
         return {"temperature": self.temperature, "top_p": self.top_p, "top_k": self.top_k, "num_ctx": self.num_ctx,
@@ -604,7 +605,7 @@ def run_task(task: Task, env, start_src: str, client, st: Settings, examples: Ex
                 r = llmmenu.constrained_chat(client, st.model, messages, st.options(st.seed + 1000 * turn), moves,
                                              BLOCKERS, edits=st.action != "structured")
             else:
-                r = client.chat(st.model, messages, st.options(st.seed + 1000 * turn), think=None)
+                r = client.chat(st.model, messages, st.options(st.seed + 1000 * turn), think=st.think)
             reply = (r.get("message") or {}).get("content", "")
             row.update(tokens=r.get("eval_count"), prompt_tokens=r.get("prompt_eval_count"))
         except Exception as exc:                         # noqa: BLE001 (a dead server ends this function, not the run)
@@ -783,7 +784,8 @@ def run(cfg: Config, args: argparse.Namespace) -> int:
         return USAGE
     st = Settings(args.model, args.turns, args.examples, args.action, args.temperature, args.top_p, args.top_k,
                   args.num_ctx, args.num_predict, args.seed, getattr(args, "render", "harness"),
-                  getattr(args, "menu", 0), getattr(args, "grammar", True))
+                  getattr(args, "menu", 0), getattr(args, "grammar", True),
+                  {"on": True, "off": False}.get(getattr(args, "think", "off")))
     name = args.run or f"agent-{time.strftime('%Y%m%d-%H%M%S')}-{re.sub(r'[^A-Za-z0-9.]+', '-', st.model)}"
     rundir = base / name
     rundir.mkdir(parents=True, exist_ok=True)
@@ -902,6 +904,8 @@ def _configure(p: argparse.ArgumentParser) -> None:
                         "default 40) and constrain the reply to them, a STOP label or an edit (llmmenu.py)")
     p.add_argument("--no-grammar", dest="grammar", action="store_false",
                    help="with --menu: the menu in the state only, the reply unconstrained")
+    p.add_argument("--think", choices=("on", "off", "default"), default="off",
+                   help="Qwen3 thinking (default off: on, a thinking model can spend --num-predict and reply nothing)")
     p.add_argument("--report", default="", metavar="RUN", help="print a run's summary (a run name or turns.jsonl) and stop")
 
 

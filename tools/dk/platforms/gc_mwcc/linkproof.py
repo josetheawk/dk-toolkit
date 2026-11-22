@@ -9,7 +9,9 @@ A pooled literal (`@N`: a float constant, a string) sits where the whole unit's 
 unfinished unit (functions still missing or in another order) is not yet the original's offset. When an
 instruction differs only because of such a literal, it is accepted if the original instruction addresses a
 place in the unit's own section that holds the same bytes as our literal: the code is the same, only the
-pool's layout is the unit's open business. A literal of another value still differs.
+pool's layout is the unit's open business. A literal of another value still differs. A literal that carries
+relocations of its own (a switch's jump table: code addresses) is compared as the final link would write it,
+each entry resolved like the function's own relocations.
 """
 
 from __future__ import annotations
@@ -169,13 +171,19 @@ def function_proof(cfg, unit: dict, obj_path, name: str) -> Proof:
         return Proof(False, "cannot link: the small-data bases were not found in __init_registers")
     local = {x.name for x in elf.symbols if x.bind == STB_LOCAL and x.name}
     ranges = [(sec, a, z) for sec, a, z in split.splits]
+    def resolve(d):
+        target, _section, why = _target(d, local, placed, names)
+        return None if why else target
     return prove(function, names[name][0], local, placed, names, sda, dol.read,
-                 literals=lambda r: literal_places(elf, r, ranges, dol.read, local))
+                 literals=lambda r: literal_places(elf, r, ranges, dol.read, local, resolve))
 
 
-def literal_places(elf, r, ranges: list[tuple[str, int, int]], read, local: set[str]) -> list[tuple[int, str]]:
+def literal_places(elf, r, ranges: list[tuple[str, int, int]], read, local: set[str],
+                   resolve=None) -> list[tuple[int, str]]:
     """Addresses in the unit's own split of r's section where the original holds the bytes of our pooled
-    literal r points at (its symbol's size; a string to its terminator)."""
+    literal r points at (its symbol's size; a string to its terminator). A literal with relocations inside
+    it (a jump table) is first written as the link would: `resolve(reloc)` -> the target's final address or
+    None; without it, or with an entry that is not a plain 32-bit address, there is no place."""
     if r.symbol not in local or not r.symbol.startswith("@") or not r.target_section:
         return []
     sec = elf.section(r.target_section)
@@ -184,9 +192,16 @@ def literal_places(elf, r, ranges: list[tuple[str, int, int]], read, local: set[
         return []
     start = r.target_value
     end = start + sym.size if sym.size else (sec.data.find(b"\0", start) + 1 or start)
-    lit = bytes(sec.data[start:end])
+    lit = bytearray(sec.data[start:end])
     if not lit:
         return []
+    for d in elf.relocations(sec.index):
+        if start <= d.offset < end:
+            target = resolve(d) if resolve is not None and d.type == 1 and d.offset + 4 <= end else None
+            if target is None:
+                return []
+            lit[d.offset - start:d.offset - start + 4] = ((target + d.addend) & 0xFFFFFFFF).to_bytes(4, "big")
+    lit = bytes(lit)
     out = []
     for section, a, z in ranges:
         if section != r.target_section:

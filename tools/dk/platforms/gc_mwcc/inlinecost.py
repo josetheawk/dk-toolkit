@@ -82,6 +82,22 @@ def calls(elf: Elf, caller: str, callee: str) -> bool | None:
     return any(named(r.symbol, callee) for r in fn.relocs)
 
 
+BRANCH_RELOCS = (10, 11, 2)               # R_PPC_REL24, R_PPC_REL14, R_PPC_ADDR24: a `bl`/`b` to the symbol
+ADDRESS_TAKEN = ("its address is taken here, not called (a function pointer passed or stored, also when written "
+                 "with a cast): there is no call to inline")
+
+
+def reference(elf: Elf, caller: str, callee: str) -> str | None:
+    """How `caller` (in `elf`) uses `callee`: "call" (a branch to it), "address" (only its address: a function
+    pointer, with or without a conversion around it), "" (not at all); None if the caller is not there."""
+    fns = elf.functions()
+    fn = fns.get(caller) or next((f for n, f in fns.items() if named(n, caller)), None)
+    if fn is None:
+        return None
+    kinds = {r.type in BRANCH_RELOCS for r in fn.relocs if named(r.symbol, callee)}
+    return "call" if True in kinds else "address" if kinds else ""
+
+
 def callers_of(elf: Elf, callee: str) -> list[str]:
     return sorted(n for n, f in elf.functions().items() if not named(n, callee)
                   and any(named(r.symbol, callee) for r in f.relocs))
@@ -197,9 +213,11 @@ def small_record(doc: dict, callee: str) -> dict | None:
     return found[0] if found else None
 
 
-def explain(doc: dict, caller: str, callee: str, ordinal: int = 0) -> list[str]:
+def explain(doc: dict, caller: str, callee: str, ordinal: int = 0, ours: str | None = None,
+            after: bool | None = None) -> list[str]:
     """Lines saying why the compiler inlines `callee` into `caller` or keeps the call, with the numbers
-    (an inline.v1 document), and what moves the decision."""
+    (an inline.v1 document), and what moves the decision. `ours`: how our object's caller uses the callee
+    (`reference`); `after`: the callee's body is written after the caller's (None: not known)."""
     lim = doc.get("limits") or {}
     limit, local_limit = lim.get("stmts"), lim.get("locals", 1024)
     full, total_cap = lim.get("max_size", 512), lim.get("total", 7000)
@@ -210,6 +228,14 @@ def explain(doc: dict, caller: str, callee: str, ordinal: int = 0) -> list[str]:
     small = small_record(doc, callee)
     stmts = f"{small['stmts']} statement(s)" if small else None
     if not checks:
+        if ours == "address":
+            return [ADDRESS_TAKEN]
+        if ours == "call":
+            why = ("its body comes after the caller in the source, so there was no body to inline when the caller "
+                   "was compiled; define it before the caller to make it a candidate") if after else \
+                  ("the call is one the inliner does not see as a plain call (a qualified virtual call, a call made "
+                   "by an inlined body in a later round, or a callee compiled under `#pragma dont_inline`)")
+            return [f"ours calls it, but the compiler recorded no inline decision for the call: {why}"]
         return ["the compiler never judged a call to it here (no call in the source, or it was folded away)"]
     judged = [c for c in checks if "est" in c]
     c0 = judged[0] if judged else checks[0]
@@ -219,7 +245,10 @@ def explain(doc: dict, caller: str, callee: str, ordinal: int = 0) -> list[str]:
     kind = "inline" if c0.get("explicit") else "auto-inline" if c0.get("auto") else "not inline"
     out = []
     if not judged:
-        if c0.get("explicit"):
+        if after and not c0.get("explicit"):
+            out.append("not inlined: its body comes after the caller in the source, so there was no body to inline "
+                       "when the caller was compiled; define it before the caller to make it a candidate")
+        elif c0.get("explicit"):
             out.append("not inlined: declared inline but its body comes after the caller (no body yet when the "
                        "caller was compiled); define it before the caller to inline it")
         elif small is None:
@@ -324,6 +353,8 @@ def measure(probe, caller: str, explicit: bool = False) -> list[str]:
         return ["the unit does not compile"]
     if calls(base, caller, probe.callee) is None:
         return [f"{caller} is not in our object"]
+    if reference(base, caller, probe.callee) == "address":
+        return [ADDRESS_TAKEN]
     if inlined(base):
         if explicit:
             size = largest(lambda k: inlined(probe.compile(k, STORE)), MAX_PROBES)
@@ -343,6 +374,18 @@ def measure(probe, caller: str, explicit: bool = False) -> list[str]:
                 "flow or declarations carry the weight, or it is not a size decision: recursion, address taken)"]
     return [f"ours calls it: {over} statement(s) over the limit (with its last {over} expression statement(s) "
             "blanked it is inlined)"]
+
+
+def defined_after(probe: "Probe", caller: str) -> bool | None:
+    """Whether the callee's definition is written after the caller's in the unit's source (None when one of
+    them is not defined there: a header, another unit)."""
+    if probe.header_rel or probe.span is None:
+        return None
+    for name in (caller, plain_name(caller) or caller):
+        span = definition(probe.source, name)
+        if span is not None:
+            return probe.span[0] > span[0]
+    return None
 
 
 def run(cfg: Config, args: argparse.Namespace) -> int:
@@ -379,21 +422,24 @@ def run(cfg: Config, args: argparse.Namespace) -> int:
         print(f"  (numbers read from the compiler: {doc.get('compiler', '?')}, limits {doc.get('limits')})")
     verdict = OK
     names = list(base.functions())
+    explicit = explicitly_inline(probe.header if probe.header_rel else probe.source, probe.span)
     for caller in callers:
-        t = calls(target, caller, args.callee)
-        theirs = "the target calls it" if t else "the target does not call it (inlined, or not used)" if t is False \
-            else "not in the target"
+        t = reference(target, caller, args.callee)
+        theirs = {"call": "the target calls it", "address": "the target takes its address (a function pointer: no call)",
+                  "": "the target does not call it (inlined, or not used)"}.get(t, "not in the target")
         print(f"  {caller}: {theirs}")
+        ours = reference(base, caller, args.callee)
         if doc is not None:
             sym = next((n for n in names if named(n, caller)), caller)
             same = [n for n in names if _oracle.oracle_name(n) == _oracle.oracle_name(sym)]
-            lines = explain(doc, sym, args.callee, same.index(sym) if sym in same else 0)
+            lines = explain(doc, sym, args.callee, same.index(sym) if sym in same else 0, ours, defined_after(probe, sym))
+            if ours == "call" and lines and lines[0].startswith("ours calls it, but the compiler recorded no"):
+                lines += ["measured with probes instead:"] + ["  " + l for l in measure(probe, caller, explicit)]
         else:
-            lines = measure(probe, caller, explicitly_inline(probe.header if probe.header_rel else probe.source, probe.span))
+            lines = measure(probe, caller, explicit)
         for line in lines:
             print(f"    {line}")
-        ours_calls = calls(base, caller, args.callee)
-        if t is not None and ours_calls is not None and bool(t) != bool(ours_calls):
+        if t is not None and ours is not None and (t == "call") != (ours == "call"):
             verdict = MISMATCH
     hint("try <unit> <callee> VARIANTS.cpp   (natural shapes first: the playbook's \"make a callee heavier\")")
     return verdict

@@ -62,9 +62,54 @@ class LinkProofTest(unittest.TestCase):
         self.assertFalse(prove(named, 0x80001000, {"k"}, placed, {}, sda, read,
                                literals=places(bytes.fromhex("40490fdb"))).ok)
 
+    def test_jump_table_placed_by_its_relocated_entries(self):
+        # our switch table sits 8 bytes later in .data than the original's (data the link strips comes first);
+        # its entries are relocations to the function's own code, so the bytes compared are the linked ones
+        from tools.dk.platforms.gc_mwcc.elf import ElfSection, ElfSymbol
+        from tools.dk.platforms.gc_mwcc.linkproof import _target, literal_places
+        fn_at, data_at = 0x80001000, 0x80250000
+
+        class Fake:
+            second = 8
+            symbols = (ElfSymbol("@30", 8, 8, 1, 0, 2), ElfSymbol("f", 0, 12, 2, 1, 1))
+            def section(self, name):
+                return ElfSection(2, ".data", 1, 0, 16, 0, 0, bytes(16)) if name == ".data" else None
+            def relocations(self, index):
+                return [Reloc(8, 1, "f", 4), Reloc(12, 1, "f", self.second)]
+        names = {"f": (fn_at, ".text")}
+        placed = {".text": fn_at, ".data": data_at}
+        table = (fn_at + 4).to_bytes(4, "big") + (fn_at + 8).to_bytes(4, "big")       # the original's table, at +0
+        original = words("3c608025", "38630000", "4e800020")                            # lis r3, T@ha; addi r3, r3, T@l
+        def read(a, n):
+            return table[a - data_at:a - data_at + n] if a >= data_at else original[:n]
+        ours = Function("f", ".text", words("3c600000", "38630000", "4e800020"),
+                        [Reloc(0x2, 6, "@30", 0, ".data", 8), Reloc(0x6, 4, "@30", 0, ".data", 8)])
+        def proof(second):
+            elf = Fake()
+            elf.second = second
+            def resolve(d):
+                target, _sec, why = _target(d, {"@30"}, placed, names)
+                return None if why else target
+            return prove(ours, fn_at, {"@30"}, placed, names, (0, 0), read, literals=lambda r: literal_places(
+                elf, r, [(".data", data_at, data_at + 8)], read, {"@30"}, resolve))
+        self.assertTrue(proof(8).ok)
+        self.assertIn("@30", proof(8).detail)
+        self.assertFalse(proof(0).ok)                    # one entry jumps elsewhere: not the original's table
+        # without a resolver a relocated literal has no place (its unrelocated bytes prove nothing)
+        self.assertEqual(literal_places(Fake(), ours.relocs[0], [(".data", data_at, data_at + 8)], read, {"@30"}), [])
+
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LiteralAdviceTest(unittest.TestCase):
+    def test_advice_only_when_a_literal_is_out_of_place(self):
+        from tools.dk.platforms.gc_mwcc.diffcmd import literal_advice
+        self.assertEqual(literal_advice([".sdata2: offset, target (first user), ours (first user)", "     +0x0    @1 1.0 (f)  |  @5 1.0 (f)"]), [])
+        got = literal_advice(["  != +0x4    @2 3.5 (h)  |  @6 1.25 (f)"])
+        self.assertEqual(len(got), 1)
+        self.assertIn("`static inline`", got[0])
 
 
 class LiteralRowsTest(unittest.TestCase):

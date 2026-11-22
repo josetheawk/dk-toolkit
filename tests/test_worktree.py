@@ -48,6 +48,75 @@ class SymlinkedOriginalTest(unittest.TestCase):
             self.assertFalse(isolated.verify_overlay(cfg, {"src/a.txt": b"BROKEN\n"})[0])
 
 
+RESTARTER = """\
+import os, sys
+from pathlib import Path
+from tools.dk.core import isolated, landing, util
+from tools.dk.core.config import load
+cfg = load(Path(sys.argv[1]))
+isolated.restart_argv = [sys.executable, *sys.argv]
+with util.project_lock(cfg.root):                 # as a locked command runs: the restart must not deadlock on it
+    head = isolated.pin_head(cfg, isolated.UNLOCKED_TRIES)      # holding the land lock too
+print("pinned", head, "after", os.environ.get(isolated.RESTARTS, "0"), "restart")
+"""
+
+
+MAKERS = """
+import sys, time, types
+from pathlib import Path
+from tools.dk.core import isolated
+cfg = types.SimpleNamespace(root=Path(sys.argv[1]))
+while time.time() < float(sys.argv[3]):
+    pass
+for k in range(3):
+    isolated._drop(cfg, isolated._worktree(cfg, f"{sys.argv[2]}-{k}"))
+"""
+
+
+class WorktreeRaceTest(unittest.TestCase):
+    def test_makers_at_once_never_trip_over_each_other(self):
+        import os
+        import subprocess
+        import sys
+        import time
+        from tools.dk.core.config import REPO
+        with tempfile.TemporaryDirectory() as d:
+            cfg = make_git_project(Path(d) / "repo")
+            start = str(time.time() + 0.5)
+            env = {**os.environ, "PYTHONPATH": str(REPO)}
+            procs = [subprocess.Popen([sys.executable, "-c", MAKERS, str(cfg.root), f"m{j}", start], cwd=REPO,
+                                      env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                     for j in range(5)]
+            outs = [p.communicate(timeout=120)[0] for p in procs]
+            self.assertEqual([p.returncode for p in procs], [0] * 5, outs)
+            self.assertNotIn("/build/dk/m", git(cfg.root, "worktree", "list"))
+
+    def test_add_is_retried_only_after_a_lost_race(self):
+        import subprocess
+        from unittest import mock
+        real = subprocess.run
+        with tempfile.TemporaryDirectory() as d:
+            cfg = make_git_project(Path(d) / "repo")
+            for message, calls, ok in (("fatal: could not find created worktree 'x'", 2, True),
+                                       ("fatal: invalid reference: nope", 1, False)):
+                adds = []
+
+                def fake(cmd, *a, **kw):
+                    if cmd[:3] == ["git", "worktree", "add"]:
+                        adds.append(cmd)
+                        if len(adds) == 1:
+                            return subprocess.CompletedProcess(cmd, 128, "", message)
+                    return real(cmd, *a, **kw)
+                with mock.patch.object(isolated.subprocess, "run", fake), mock.patch("time.sleep"), \
+                        mock.patch.object(isolated, "_pinned", None):
+                    if ok:
+                        isolated._drop(cfg, isolated._worktree(cfg, "retry"))
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "invalid reference"):
+                            isolated._worktree(cfg, "retry")
+                self.assertEqual(len(adds), calls, message)
+
+
 def _run(cfg, action, **kw):
     import argparse
     import contextlib
@@ -87,6 +156,11 @@ class WorktreeCommandTest(unittest.TestCase):
         self.assertFalse(dol.is_symlink())                 # a copy: a build tree can't reach main's file
         self.assertEqual(dol.read_bytes(), b"ORIGINAL")
         self.assertTrue((tree / "build" / "tools").is_symlink())
+        self.assertTrue((tree / "build" / "scratch").is_dir())    # its own scratch dir
+        notes = tree / "build" / "dk" / "notes"                     # the main checkout's notes, by the worktree's own path
+        self.assertTrue(notes.is_symlink())
+        self.assertEqual(notes.resolve(), (self.cfg.root / "build" / "dk" / "notes").resolve())
+        self.assertIn(f"scratch: {tree / 'build' / 'scratch'}/", out)
         self.assertEqual(worktreecmd.changes(tree), [])    # everything it added is ignored
         self.assertIn("--dtk", worktreecmd.setup_steps(self.cfg, tree)[0])
 
@@ -353,12 +427,35 @@ class SyncTest(unittest.TestCase):
         self.assertEqual((self.a1 / "src" / "m.txt").read_text(), LINES.replace("line 9", "mine 9"))
         self.assertEqual((self.a1 / "src" / "a.txt").read_text(), "theirs\n")
 
+    def test_notes_written_in_a_worktree_move_to_the_main_checkout(self):
+        from tools.dk.core.worktreecmd import link_notes
+        here, shared = self.a1 / "build" / "dk" / "notes", self.repo / "build" / "dk" / "notes"
+        if here.is_symlink():
+            here.unlink()
+        here.mkdir(parents=True, exist_ok=True)
+        shared.mkdir(parents=True, exist_ok=True)
+        (here / "mine.md").write_text("from the worktree\n")
+        self.assertIn("->", link_notes(self.a1))
+        self.assertTrue(here.is_symlink())
+        self.assertEqual((shared / "mine.md").read_text(), "from the worktree\n")
+        self.assertEqual(link_notes(self.a1), "")                          # already right
+        self.assertEqual(link_notes(self.repo), "")                        # the main checkout keeps its folder
+        self.assertFalse((self.repo / "build" / "dk" / "notes").is_symlink())
+        here.unlink()                                                      # the same note in both places: not linked
+        here.mkdir()
+        (here / "mine.md").write_text("another\n")
+        self.assertIn("not linked", link_notes(self.a1))
+        self.assertEqual((shared / "mine.md").read_text(), "from the worktree\n")
+
     def test_the_sync_command(self):
         (self.a1 / "src" / "m.txt").write_text(LINES.replace("line 9", "mine 9"))
+        import shutil
+        shutil.rmtree(self.a1 / "build" / "scratch", ignore_errors=True)   # a worktree older than the scratch dir
         code, out = _run(load(self.a1), "sync")
         self.assertEqual(code, 1, out)
         self.assertIn("REFUSED", out)
         self.assertIn("src/m.txt", out)
+        self.assertTrue((self.a1 / "build" / "scratch").is_dir())
         code, out = _run(load(self.a1), "sync", keep_mine=["./src/m.txt"])
         self.assertEqual(code, 0, out)
         self.assertIn("1 kept as yours", out)
@@ -395,6 +492,42 @@ class SyncTest(unittest.TestCase):
             isolated.pin_head(load(self.a1))
         self.assertEqual(git(self.a1, "rev-parse", "HEAD"), git(self.repo, "rev-parse", "shared"))   # synced anyway
         self.assertEqual(isolated.pin_head(load(self.a1)), git(self.repo, "rev-parse", "shared"))    # the rerun goes on
+
+    def _toolkit_commit(self):
+        (self.repo / "tools" / "dk").mkdir(parents=True, exist_ok=True)
+        (self.repo / "tools" / "dk" / "units.py").write_text("# newer\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "toolkit")
+
+    def test_a_cli_run_restarts_itself_when_the_sync_brings_toolkit_changes(self):
+        # a real process (its own locks): it replaces itself once and the fresh run goes on to the end
+        import os
+        import subprocess
+        import sys
+        from tools.dk.core.config import REPO
+        self._toolkit_commit()
+        env = {**os.environ, "PYTHONPATH": str(REPO)}
+        env.pop(isolated.RESTARTS, None)
+        script = Path(self._tmp.name) / "restarter.py"
+        script.write_text(RESTARTER)
+        proc = subprocess.run([sys.executable, str(script), str(self.a1)], cwd=REPO, env=env,
+                              capture_output=True, text=True, timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("restarting this command with the new toolkit", proc.stdout)
+        self.assertNotIn("run the same command again", proc.stdout)
+        self.assertEqual(proc.stdout.count("restarting"), 1, proc.stdout)
+        self.assertIn(f"pinned {git(self.repo, 'rev-parse', 'shared')} after 1 restart", proc.stdout)
+
+    def test_a_run_that_keeps_restarting_is_stopped(self):
+        import os
+        from unittest import mock
+        self._toolkit_commit()
+        with mock.patch.object(isolated, "restart_argv", ["python3", "-m", "x"]), \
+                mock.patch.dict(os.environ, {isolated.RESTARTS: str(isolated.MAX_RESTARTS)}), \
+                mock.patch.object(os, "execv") as execv:
+            with self.assertRaisesRegex(isolated.LandError, "run the same command again"):
+                isolated.pin_head(load(self.a1))
+        execv.assert_not_called()
 
     def test_raw_commits_in_the_worktree_are_refused(self):
         (self.a1 / "src" / "a.txt").write_text("raw\n")

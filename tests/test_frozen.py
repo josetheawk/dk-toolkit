@@ -103,6 +103,10 @@ class Guard(unittest.TestCase):
         self.assertEqual(self.changed({"n.cpp": new.encode()}, {"n.cpp": None}), ["fn_80001000"])
         self.assertEqual(self.changed({"n.txt": None}, {"n.txt": new.encode()}), [])   # not a source file
 
+    def test_guard_switch_off(self):
+        cfg = SimpleNamespace(platform="x", platform_options={"frozen": {"guard": False}})
+        self.assertEqual(frozen.guard(cfg, {"a.cpp": b"int f() { return 0; }"}, lambda rel: b""), [])
+
     def test_guard_message_says_how_to_release(self):
         mod = SimpleNamespace(frozen_definitions=lambda cfg: (WANT, "llm-data/eval/released.json"))
         import tools.dk.platforms as platforms

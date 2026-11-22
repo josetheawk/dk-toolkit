@@ -50,6 +50,26 @@ class LocalNamesTest(unittest.TestCase):
         self.assertIn("int unmount = CARDUnmount(chan);", new)
         self.assertNotIn("t0", new.split("void f")[1])
 
+    def test_placeholders_holding_other_values_are_named_from_the_value(self):
+        src = """struct Node { Node* mNext; float speed; };
+void f(Node* node, float z1, float scale) {
+    float t0 = z1;
+    Node* t1 = node->mNext;
+    float t2;
+    t2 = node->speed * scale;
+    float value = t0 + t2;
+    node = t1;
+}
+"""
+        new, renames = name_placeholders(src, body(src), {"node", "z1", "scale", "value"}, PLACEHOLDER_LOCAL)
+        self.assertEqual(set(renames), {"t0", "t1", "t2"})
+        self.assertEqual(renames["t1"], "next")
+        for name in renames.values():           # never a placeholder, never a name the file already uses
+            self.assertIsNone(PLACEHOLDER_LOCAL.fullmatch(name))
+            self.assertNotIn(name, {"node", "z1", "scale", "value", "Node", "mNext", "f"})
+        self.assertEqual(len(set(renames.values())), 3)
+        self.assertNotRegex(new.split("void f")[1], r"\bt[012]\b")
+
 
 if __name__ == "__main__":
     unittest.main()

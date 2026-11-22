@@ -82,7 +82,7 @@ def function_blocker(row: dict, cost: dict, thaw: tuple, tried: dict) -> dict:
     worker, tool = row["worker"], TOOL[cls]
     if held and held in thaw:
         worker, tool, base = "cpu", TOOL["thawed"], cost["thawed"]
-    elif held:
+    elif held and row.get("guarded", True):          # the commit guard is on: nobody may land it
         worker = "frozen"
     return {"kind": "function", "name": row["function"], "class": cls, "worker": worker, "tool": tool,
             "size": row["size"], "fuzzy": row.get("fuzzy"), "held": held, "thawed": bool(held and held in thaw),

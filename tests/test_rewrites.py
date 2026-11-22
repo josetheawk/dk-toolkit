@@ -107,6 +107,47 @@ class RuleTest(unittest.TestCase):
         self.assertIn("    if (a < b) a = 1;\n    if (p) b = 2;\n    if (x) b = 3;", got)
         self.assertIn("    if (a < b) a = 1;\n    if (p) b = 2;\n    if (0.0f != x) b = 3;", got)
 
+    def test_reassociate_never_regroups_floating_point_math(self):
+        # a float literal, a float parameter, a float local: rounding depends on the grouping and the order
+        for body in ("    p->v = 0.5f * (2.0f * a) * b * a;\n", "    p->v = a * x * b;\n", "    p->v = x + a + 1;\n",
+                     "    float t = p->m;\n    p->v = t * a * b;\n", "    double d = 1;\n    p->v = a + (d + b);\n",
+                     "    p->v = a * 2.5 * b;\n", "    p->v = 1e3 * a * b;\n"):
+            self.assertEqual(outs("reassociate", body), [], body)
+            s = site(body)
+            s.guards = True
+            self.assertEqual(list(candidates(s, [BY_NAME["reassociate"]])), [], body)
+
+    def test_reassociate_on_operands_of_unknown_type_needs_a_compiled_guard(self):
+        body = "    if (a) {\n        p->v = p->m * p->n * a;\n    }\n"
+        self.assertEqual(outs("reassociate", body), [])                 # a member may be a float: no candidate
+        s = site(body)
+        s.guards = True
+        got = [new for _, _, new in candidates(s, [BY_NAME["reassociate"]])]
+        self.assertEqual(len(got), 2)
+        guard = "        (void)sizeof(sizeof((char*)(p->m)) + sizeof((char*)(p->n)) + sizeof((char*)(a))); /* dk-guard */\n"
+        for new in got:
+            self.assertIn(guard + "        p->v = p->m * ", new)          # before the statement, inside its block
+        from tools.dk.platforms.gc_mwcc.sourcemoves import strip_guards
+        self.assertIn("    if (a) {\n        p->v = p->m * (p->n * a);\n    }\n", [strip_guards(n) for n in got][0])
+        # a statement that is not directly in a block has nowhere safe for the guard line: no candidate
+        s = site("    if (a)\n        p->v = p->m + p->n + 4;\n")
+        s.guards = True
+        self.assertEqual(list(candidates(s, [BY_NAME["reassociate"]])), [])
+
+    def test_reassociate_integers_and_pointers_need_no_guard(self):
+        got = outs("reassociate", "    int i = b;\n    char* q = 0;\n    q = q + i + 4;\n    a = a * b * i;\n    a = p->m & p->n & 3;\n")
+        self.assertTrue(any("q = q + (i + 4);" in g for g in got))
+        self.assertTrue(any("a = a * i * b;" in g for g in got))
+        self.assertTrue(any("a = p->m & (p->n & 3);" in g for g in got))     # bit operations are integers by the language
+        self.assertFalse(any("dk-guard" in g for g in got))
+
+    def test_declared_kinds_reads_parameters_and_locals(self):
+        s = site("    float f;\n    u32 n;\n    Vec3 v;\n    float* fp;\n    for (int i = 0; i < a; i++) { double f2; }\n")
+        kinds = rewrites.declared_kinds(s)
+        self.assertEqual({k: kinds[k] for k in ("a", "x", "p", "f", "n", "v", "fp", "i", "f2")},
+                         {"a": "int", "x": "float", "p": "int", "f": "float", "n": "int", "v": "unknown", "fp": "int",
+                          "i": "int", "f2": "float"})
+
     def test_reassociate(self):
         got = outs("reassociate", "    a = a + (b + 4);\n")
         self.assertEqual(got, ["    a = a + b + 4;"])
@@ -210,7 +251,7 @@ class RuleTest(unittest.TestCase):
 
     def test_split_cast_compare_cast_if_invert(self):
         self.assertEqual(outs("split-init", "    int k = a;\n"), ["    int k;\n    k = a;"])
-        self.assertEqual(outs("cast-call", "    S* q = Get(a);\n"), ["    S* q = (S*)Get(a);"])
+        self.assertEqual(outs("cast-call", "    S* q = Get(a);\n"), [])       # never adds one: a same-type cast is a device
         self.assertEqual(outs("cast-call", "    S* q = (S*)Get(a);\n"), ["    S* q = Get(a);"])
         self.assertEqual(outs("compare-cast", "    if (p->c == 3) a = 1;\n"),
                          ["    if ((int)p->c == 3) a = 1;", "    if ((unsigned int)p->c == 3) a = 1;"])

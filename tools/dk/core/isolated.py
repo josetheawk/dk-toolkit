@@ -38,6 +38,27 @@ UNLOCKED_TRIES = 2   # then verify holding the lock: commits take it too, so HEA
 TOOLKIT = Path(__file__).resolve().parents[1].relative_to(Path(__file__).resolve().parents[3]).as_posix()   # tools/dk
 
 
+# The command line that started this process (set by the CLI entry point; None inside tests and
+# library use): what _restart() runs again. RESTARTS counts restarts in a row through the environment.
+restart_argv: list[str] | None = None
+RESTARTS = "DK_RESTARTED"
+MAX_RESTARTS = 3
+
+
+def _restart(reason: str) -> None:
+    """Replace this process with a fresh run of the same command line (it loads the toolkit now on
+    disk). Returns, doing nothing, when the process is not a CLI run or has restarted MAX_RESTARTS
+    times already. The locks this process holds are released by the exec (their files close)."""
+    done = int(os.environ.get(RESTARTS, "0") or 0)
+    if not restart_argv or done >= MAX_RESTARTS:
+        return
+    print(f"{reason}: restarting this command with the new toolkit", flush=True)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.environ[RESTARTS] = str(done + 1)
+    os.execv(restart_argv[0], restart_argv)
+
+
 class LandError(Exception):
     """A dk worktree could not be brought up to the shared branch (its sync conflicts)."""
 
@@ -62,7 +83,12 @@ def pin_head(cfg: Config, attempt: int = 0) -> str:
         after = git(cfg.root, "rev-parse", "HEAD").stdout.strip()
         if ok and before != after and git(cfg.root, "diff", "--name-only", before, after, "--", TOOLKIT).stdout.strip():
             # this process runs the toolkit it loaded before the sync, which may not know the formats
-            # the new commits wrote (a units.toml table): stop instead of composing with it
+            # the new commits wrote (a units.toml table): start over with the new one instead of
+            # composing with it (the worktree is synced already, so the fresh run goes on)
+            if _holding:
+                landing.release()
+                _holding = False
+            _restart(f"the sync brought in toolkit changes ({TOOLKIT})")
             ok, detail = False, (f"the sync brought in toolkit changes ({TOOLKIT}): this process still runs the old "
                                  "toolkit; run the same command again")
         if not ok:
@@ -101,21 +127,61 @@ def sweep_dead(cfg: Config) -> list[str]:
     return gone
 
 
+WORKTREE_LOCK = "dk-worktree.lock"          # in the git common dir: one make/drop/prune at a time
+ADD_RACES = ("could not find created worktree", "failed to read")   # another `worktree add` half-way through
+ADD_TRIES = 4
+
+
+@contextlib.contextmanager
+def worktree_lock(root: Path):
+    """Serialise this repository's `git worktree add/remove/prune` across dk processes: `git worktree add`
+    reads every other worktree's admin entry, and one that another process is still writing (or pruning)
+    makes it fail with "could not find created worktree" or "failed to read .../commondir"."""
+    import fcntl
+    out = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=root,
+                         capture_output=True, text=True).stdout.strip()
+    common = Path(out) if out else Path(root) / ".git"
+    if not common.is_dir():                     # not a git repository: git itself will say so
+        yield
+        return
+    with open(common / WORKTREE_LOCK, "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def add_worktree(root: Path, args: list[str], tries: int = ADD_TRIES) -> subprocess.CompletedProcess:
+    """`git worktree add ARGS` under the lock, retried when it lost a race with a git process that does
+    not take the lock (an entry it read was half-made); any other failure is returned at once."""
+    import time
+    for k in range(tries):
+        with worktree_lock(root):
+            proc = subprocess.run(["git", "worktree", "add", *args], cwd=root, capture_output=True, text=True)
+            if proc.returncode == 0 or not any(m in proc.stderr for m in ADD_RACES) or k == tries - 1:
+                return proc
+            subprocess.run(["git", "worktree", "prune"], cwd=root, capture_output=True)
+        time.sleep(0.2 * (k + 1))
+    return proc
+
+
 def _worktree(cfg: Config, name: str) -> Path:
     tree = cfg.root / "build" / "dk" / name
     sweep_dead(cfg)
-    subprocess.run(["git", "worktree", "remove", "--force", str(tree)], cwd=cfg.root, capture_output=True)
-    shutil.rmtree(tree, ignore_errors=True)
-    subprocess.run(["git", "worktree", "prune"], cwd=cfg.root, capture_output=True)
-    proc = subprocess.run(["git", "worktree", "add", "--detach", str(tree), _pinned or "HEAD"], cwd=cfg.root,
-                          capture_output=True, text=True)
+    with worktree_lock(cfg.root):
+        subprocess.run(["git", "worktree", "remove", "--force", str(tree)], cwd=cfg.root, capture_output=True)
+        shutil.rmtree(tree, ignore_errors=True)
+        subprocess.run(["git", "worktree", "prune"], cwd=cfg.root, capture_output=True)
+    proc = add_worktree(cfg.root, ["--detach", str(tree), _pinned or "HEAD"])
     if proc.returncode != 0:
         raise RuntimeError(proc.stderr.strip())
     return tree
 
 
 def _drop(cfg: Config, tree: Path) -> None:
-    subprocess.run(["git", "worktree", "remove", "--force", str(tree)], cwd=cfg.root, capture_output=True)
+    with worktree_lock(cfg.root):
+        subprocess.run(["git", "worktree", "remove", "--force", str(tree)], cwd=cfg.root, capture_output=True)
     shutil.rmtree(tree, ignore_errors=True)
 
 

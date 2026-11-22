@@ -32,7 +32,7 @@ from pathlib import Path
 from ...core.command import BUILD_ERROR, MISMATCH, OK, USAGE, Command, hint
 from ...core.config import Config
 from .elf import Elf
-from . import objcache
+from . import objcache, reuse
 from .matching import MatchError, compile_command, resolve_unit, retarget, run_compile
 
 TAG_PARAM, TAG_LOCAL, TAG_BLOCK = 0x05, 0x0C, 0x0B
@@ -865,7 +865,7 @@ def analyse(cfg: Config, unit: dict, symbol: str, source: Path | None, work: Pat
     left, right = pair[0]["instructions"], pair[1]["instructions"]
     return Analysis(float(pair[0].get("match_percent", 0.0)), fn, register_map(left, right),
                     offset_ivs(left), offset_ivs(right), mismatched_lines(line_table(elf, symbol), left, right),
-                    float_rows(left, right)), ""
+                    float_rows(left, right), reuse=reuse.advice(left, right)), ""
 
 
 @dataclass
@@ -877,6 +877,7 @@ class Analysis:
     iv_ours: int = 0
     lines: Counter = field(default_factory=Counter)   # source lines of our differing instructions
     floaty: bool = False
+    reuse: list = field(default_factory=list)   # re-read vs reuse / base-copy advice (reuse.py)
 
 
 def _print(percent: float, fn: DwarfFunction | None, pairs: dict[str, Counter], symbol: str) -> list[Row]:
@@ -1017,6 +1018,9 @@ def run(cfg: Config, args: argparse.Namespace) -> int:
     if args.truth:
         from .regtruth import run_truth
         return run_truth(cfg, args.truth_unit or args.unit, args.all, args.jobs, args.sample, args.seed)
+    if args.write:
+        from .regwrite import run as run_write
+        return run_write(cfg, args)
     if args.why_temp:
         return run_reach(cfg, args, why=True)
     if args.residue:
@@ -1046,7 +1050,7 @@ def run(cfg: Config, args: argparse.Namespace) -> int:
             hidden = [f"{v.name} ({v.reg})" for v in fn.vars if v.reg and v.reg != "stack" and not callee_saved(v.reg)]
             if hidden and any(not r.names for r in table):
                 print("  debug info puts these in volatile registers; an unnamed row may be one of them: " + ", ".join(hidden))
-        tips = index_advice(res.iv_target, res.iv_ours) + advice(fn, table)
+        tips = index_advice(res.iv_target, res.iv_ours) + res.reuse + advice(fn, table)
         for t in tips:
             print("  - " + t)
         if percent == 100.0:
@@ -1154,6 +1158,22 @@ def degree_lines(dg, limit: int = 6) -> list[str]:
                    f"or copy merged into its register): a value that keeps its own register leaves in the first scan)")
     if not dg.get("levers"):
         out.append("    no one- or two-value degree lever")
+    return out
+
+
+def spill_lines(record: dict, classes=("gpr", "fpr"), limit: int = 6) -> list[str]:
+    """The warning under `regs --reach` when simplify got stuck (oracle.spill_picks): those picks follow spill
+    cost, which the solver's order and degree model does not reproduce, so its verdict and levers may be wrong."""
+    from . import oracle
+    names = {v.get("index"): v for v in record.get("vregs", [])}
+    out = []
+    for cls in classes:
+        picks = oracle.spill_picks(record, cls)
+        if picks:
+            who = ", ".join(_value(names.get(x) or {"index": x, "kind": "value"}) for x in picks[:limit])
+            out.append(f"  {cls}: spill path: this verdict is unreliable ({len(picks)} value(s) left simplify by spill cost, "
+                       f"not by degree: {who}{', ...' if len(picks) > limit else ''}; the degree levers and \"not reachable\" "
+                       "do not model those picks)")
     return out
 
 
@@ -1376,6 +1396,10 @@ def reach_report(cfg: Config, unit: dict, symbol: str, text: str, say=print, lim
                 say(f"    declaration order alone reaches it: declare {', '.join(str(x[0]) for x in d['declare'])}")
             elif r.get("reachable") and r.get("mode") != "already":
                 say("    declaration order alone does not reach it")
+        spill = spill_lines(e.record, sorted(an.get("classes", {})))
+        out["spill_path"] = bool(spill)
+        for line in spill:
+            say(line)
         checks = []
         if an.get("reachable"):
             checks.append(("order", oracle.force_spec(symbol, an, "rules")))
@@ -1396,7 +1420,8 @@ def reach_report(cfg: Config, unit: dict, symbol: str, text: str, say=print, lim
             say(f"  forced {label}: {'EXACT' if ok else 'not exact'} ({f.percent:.2f}%, values {fr}/{fk})")
         out["force_exact"] = exact_any
         say(f"verdict: {'reachable' if an.get('reachable') else 'not reachable' if an.get('reachable') is False else 'unknown'}"
-              f" by order; force-mode exact: {'yes' if exact_any else 'no'}")
+              f" by order; force-mode exact: {'yes' if exact_any else 'no'}"
+              + ("; spill path: this verdict is unreliable" if spill else ""))
     finally:
         shutil.rmtree(closer.work, ignore_errors=True)
     return (OK if out.get("force_exact") and out.get("analysis", {}).get("reachable") else MISMATCH), out
@@ -1524,8 +1549,16 @@ def _configure(p: argparse.ArgumentParser) -> None:
     p.add_argument("--try", dest="try_", action="store_true",
                    help="compile variants in a private copy (loop indexing, declaration order: target order first, then single "
                         "moves), climbing from the best while it improves")
-    p.add_argument("--apply", action="store_true", help="with --try: write the copy into the unit's source if exact")
-    p.add_argument("--limit", type=int, default=40, help="with --try: most variants to compile per climbing step (default 40, at most 3 steps)")
+    p.add_argument("--write", action="store_true",
+                   help="`regs --write [UNIT] FN [--apply]`: turn a reachable register order into a source change: every "
+                        "block's scalar and pointer locals declared in other orders (lists split, initializers kept in "
+                        "place as assignments; the solver's rule names first), each compiled with the oracle, climbing "
+                        "`--rounds` rounds from the best; an exact one passes close's final check (regwrite.py)")
+    p.add_argument("--rounds", type=int, default=2, help="with --write: climbing rounds (default 2)")
+    p.add_argument("--out", help="with --write: when nothing is exact, write the best source here (a start for `close --source`)")
+    p.add_argument("--apply", action="store_true", help="with --try / --write: write the copy into the unit's source if exact")
+    p.add_argument("--limit", type=int, default=40, help="with --try: most variants to compile per climbing step (default 40, at most 3 steps); with --write: per state "
+                        "and round (default 160)")
 
 
 COMMAND = Command("regs", "matching", "per-variable registers ours vs target (register-numbering near misses)", run, _configure)

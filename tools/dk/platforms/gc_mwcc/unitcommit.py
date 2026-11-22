@@ -384,7 +384,52 @@ def unit_overlay(cfg: Config, unit: dict) -> tuple[dict, list[str]]:
         overlay[dtk_rel] = composed.encode()
     overlay[opts["symbols"]] = compose_symbols(_head(cfg, opts["symbols"]), (cfg.root / opts["symbols"]).read_text(),
                                                ranges, words).encode()
+    # Ledger docs (dk.toml `save_docs`, e.g. the list of inline helpers): a working edit that names this
+    # unit rides along, so an agent's entry for a new helper lands with the code that uses it.
+    overlay.update({rel: data for rel, data in save_docs_overlay(cfg, rel_unit).items() if rel not in overlay})
     return overlay, files
+
+
+def save_docs_overlay(cfg: Config, rel_unit: str) -> dict[str, bytes]:
+    """The doc edits that ride with a save of `rel_unit` (its source path under the source root). Each
+    dk.toml `save_docs` entry is a path or a glob (`docs/x/*.md`); of a doc's edits only the hunks that
+    name the unit ride (doc_delta), so notes about other units stay in the working tree for their own save."""
+    names = [rel_unit.rsplit("/", 1)[-1].rsplit(".", 1)[0], rel_unit.rsplit(".", 1)[0]]
+    out: dict[str, bytes] = {}
+    for pattern in cfg.platform_options.get("save_docs", []):
+        for f in sorted(cfg.root.glob(pattern)):
+            rel = cfg.rel(f)
+            if not f.is_file() or rel in out:
+                continue
+            head = isolated.show(cfg, rel)
+            if f.read_bytes() == head:
+                continue
+            composed = doc_delta((head or b"").decode("utf-8", "replace"), f.read_text(errors="replace"), names)
+            if composed is not None:
+                out[rel] = composed.encode()
+    return out
+
+
+def doc_delta(head: str, work: str, names: list[str]) -> str | None:
+    """HEAD's text of a doc plus the working edits that name the unit, or None when none does. An edit
+    (one changed stretch of lines) names the unit when one of `names` stands as a whole word in its old
+    or new lines or in the heading it sits under."""
+    import difflib
+    word = re.compile(r"(?<![\w])(?:" + "|".join(re.escape(n) for n in names if n) + r")(?![\w])")
+    a, b = head.splitlines(keepends=True), work.splitlines(keepends=True)
+    out, took = [], False
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        if tag == "equal":
+            out += a[i1:i2]
+            continue
+        heading = next((line for line in reversed(b[:j1]) if line.lstrip().startswith("#")), "")
+        near = a[i1:i2] + b[j1:j2] + [heading]
+        if any(word.search(line) for line in near):
+            out += b[j1:j2]
+            took = True
+        else:
+            out += a[i1:i2]
+    return "".join(out) if took else None
 
 
 def commit_with_floor(cfg: Config, overlay: dict, measures: dict, message: str) -> tuple[bool, str]:

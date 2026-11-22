@@ -67,6 +67,13 @@ class UnlockTest(unittest.TestCase):
         self.assertEqual((b["worker"], b["thawed"], b["held"]), ("cpu", True, "near-sample-60"))
         none = unlock.rank(REPORT, ROWS, thaw=())
         self.assertEqual(sorted(u["unit"] for u in none["held"]), ["held", "thawed"])
+        # the commit guard off (route marks the rows): the unit is queued and valued like any other
+        open_rows = [{**r, "worker": "cpu", "guarded": False} if r["unit"] == "held" else r for r in ROWS]
+        opened = unlock.rank(REPORT, open_rows, thaw=())
+        self.assertEqual([u["unit"] for u in opened["held"]], ["thawed"])
+        unit = next(u for u in opened["units"] if u["unit"] == "held")
+        self.assertIsNotNone(unit["value"])
+        self.assertEqual(unit["blockers"][0]["worker"], "cpu")
         rows = unlock.annotate(ROWS, self.r)
         q = closequeue.queue_rows(rows, {("held", "h"): "gate-lora2"}, set(), set(), 80.0, 2048, 8192)
         self.assertNotIn("h", [r["function"] for r in q])

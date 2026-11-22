@@ -75,6 +75,26 @@ class StaleReportTest(unittest.TestCase):
                        env={**os.environ, "GIT_COMMITTER_DATE": env_date, "GIT_AUTHOR_DATE": env_date})
         self.assertIsNotNone(progress.stale(self.cfg))
 
+    def test_a_source_changed_after_the_report_is_flagged_until_a_build_checked_it(self):
+        self.assertIsNone(progress.stale(self.cfg))
+        src = self.cfg.root / "src" / "edited.cpp"
+        src.parent.mkdir(exist_ok=True)
+        src.write_text("int x;\n")
+        later = self.cfg.report.stat().st_mtime + 60
+        os.utime(src, (later, later))
+        why = progress.stale(self.cfg)
+        self.assertIn("older than 1 source file(s) (src/edited.cpp", why)
+        self.assertEqual(progress.sources_newer(self.cfg, later), [])
+        # ninja found nothing to rewrite (a file no unit uses): the stamp says the report was checked
+        stamp = self.cfg.root / progress.CHECKED
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        stamp.write_text("checked\n")
+        os.utime(stamp, (later + 1, later + 1))
+        self.assertIsNone(progress.stale(self.cfg))
+        newer = later + 30                                     # and a later edit is stale again
+        os.utime(src, (newer, newer))
+        self.assertIsNotNone(progress.stale(self.cfg))
+
 
 if __name__ == "__main__":
     unittest.main()

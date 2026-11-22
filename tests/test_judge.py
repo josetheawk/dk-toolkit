@@ -241,10 +241,12 @@ class SameTypeCastTest(unittest.TestCase):
     def test_the_probe_and_the_flags(self):
         after = self.SRC.replace("= chase->NthFollower(0)", "= (Ns::NpcBase*)chase->NthFollower(0)")
         same = {("Ns::NpcBase*", "chase->NthFollower(0)")}
-        flag = "cast to its own type changes the code (Ns::NpcBase*)chase->NthFollower(0)"
+        flag = "cast of a call's result to the type the call already returns (Ns::NpcBase*)chase->NthFollower(0)"
         self.assertEqual(self.casts(after, self.fake(same)), ([flag], []))
-        self.assertEqual(self.casts(after, self.fake(same, steers=False)),                  # no effect: noise to drop
-                         ([], ["redundant cast to its own type (Ns::NpcBase*)chase->NthFollower(0)"]))
+        self.assertEqual(self.casts(after, self.fake(same, steers=False)), ([flag], []))    # a no-op on a call: refused either way
+        plain = self.SRC.replace("+ s;", "+ (short)s;")                                     # not a call: by its effect
+        self.assertEqual(self.casts(plain, self.fake({("short", "s")}, steers=False)),
+                         ([], ["redundant cast to its own type (short)s"]))
         self.assertEqual(self.casts(after, self.fake(set())), ([], []))                    # not its type: kept
         self.assertEqual(self.casts(self.SRC, self.fake(same)), ([], []))                  # no cast added
         self.assertEqual(review(self.SRC, after, "f", probe=self.fake(same)), ("reject", [flag]))
@@ -266,11 +268,57 @@ class SameTypeCastTest(unittest.TestCase):
                 return 100.0 if subprocess.run(cmd, capture_output=True, text=True, cwd=tmp).returncode == 0 else None
         same = self.SRC.replace("= chase->NthFollower(0)", "= (Ns::NpcBase*)chase->NthFollower(0)") \
             .replace("+ s;", "+ (int)(u32)u + (short)s;")
-        self.assertEqual(self.casts(same, probe)[1], ["redundant cast to its own type (Ns::NpcBase*)chase->NthFollower(0)",
-                                                      "redundant cast to its own type (u32)u",
-                                                      "redundant cast to its own type (short)s"])
+        self.assertEqual(self.casts(same, probe), (
+            ["cast of a call's result to the type the call already returns (Ns::NpcBase*)chase->NthFollower(0)"],
+            ["redundant cast to its own type (u32)u", "redundant cast to its own type (short)s"]))
         other = self.SRC.replace("= chase->NthFollower(0)", "= (Ns::NpcBase*)chase->m3C").replace("+ s;", "+ (int)s;")
         self.assertEqual(self.casts(other, probe), ([], []))                               # an upcast, a widening
+
+
+class CallDeviceTest(unittest.TestCase):
+    """The two devices a search may not hand back: a call's result cast to its own type, a call routed
+    through an inline that only passes its parameters on."""
+    HEAD = ('struct S { int k; };\nextern "C" S* find(S* s, int key);\nextern "C" int parse(const char* text, int base);\n'
+            "struct T : S {};\nT* down(S* s);\n")
+    SRC = HEAD + "int f(S* s, const char* text) {\n    S* hit = find(s, 3);\n    int n = parse(text, 10);\n    return hit->k + n;\n}\n"
+
+    def reasons(self, after: str, probe=None):
+        return judge(self.SRC, after, None, None, None, None, "f", probe=probe).reasons
+
+    def test_a_cast_of_a_call_to_its_own_return_type_is_refused_from_the_text(self):
+        from tools.dk.platforms.gc_mwcc.judge import screen
+        after = self.SRC.replace("= find(s, 3)", "= (S*)find(s, 3)")
+        want = ["cast of a call's result to the type the call already returns (S*)find(s, 3)"]
+        self.assertEqual(self.reasons(after), want)
+        self.assertEqual(screen(self.SRC, after, "f"), want)
+        # a cast that converts is not one (down() returns T*, the local is an S*: an upcast written out)
+        converting = self.SRC.replace("= find(s, 3)", "= (S*)down(s)")
+        self.assertEqual(self.reasons(converting), [])
+        self.assertEqual(self.reasons(self.SRC), [])
+
+    def test_a_call_through_a_forwarding_inline_is_refused(self):
+        from tools.dk.platforms.gc_mwcc.judge import forwarding_inlines, screen
+        wrapper = "static inline int parseInline(const char* text, int base) {\n    return parse(text, base);\n}\n"
+        after = self.SRC.replace("int f(", wrapper + "int f(").replace("= parse(text, 10)", "= parseInline(text, 10)")
+        self.assertEqual(forwarding_inlines(after), {"parseInline": "parse"})
+        want = "routes 1 call(s) of parse through the forwarding inline parseInline (it only passes its parameters on)"
+        self.assertIn(want, self.reasons(after))
+        self.assertIn(want, screen(self.SRC, after, "f"))
+        # a search state's placeholder is not the screen's business (the final check writes its type)
+        self.assertEqual(screen(self.SRC, self.SRC.replace("int n = parse", "__typeof__(parse(text, 10)) n = parse"), "f"), [])
+        # a wrapper that was already in the file: a call newly routed through it is the same device
+        had = self.SRC.replace("int f(", wrapper + "int f(")
+        self.assertIn(want, judge(had, after, None, None, None, None, "f").reasons)
+        self.assertEqual(judge(after, after, None, None, None, None, "f").reasons, [])      # nothing new routed
+
+    def test_a_helper_that_computes_is_not_a_forwarding_inline(self):
+        from tools.dk.platforms.gc_mwcc.judge import forwarding_inlines
+        for helper in ("static inline int parseTen(const char* text) {\n    return parse(text, 10);\n}\n",        # binds an argument
+                       "static inline int parseRev(int base, const char* text) {\n    return parse(text, base);\n}\n",   # reorders
+                       "static inline int parsePlus(const char* text, int base) {\n    return parse(text, base) + 1;\n}\n",
+                       "static inline int parseTwice(const char* text, int base) {\n    parse(text, base);\n    return parse(text, base);\n}\n",
+                       "static int parseOut(const char* text, int base) {\n    return parse(text, base);\n}\n"):          # not inline
+            self.assertEqual(forwarding_inlines(self.HEAD + helper), {}, helper)
 
 
 class DwarfTypeTest(unittest.TestCase):

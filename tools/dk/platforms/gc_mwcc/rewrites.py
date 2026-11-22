@@ -166,6 +166,7 @@ class Site:
     members: frozenset | None = None                      # data members of `this`'s class (debug info)
     prefer: frozenset = frozenset()                       # locals the rank solver flags (tried first)
     accessors: dict | None = None                         # {array member: [(accessor, "ptr"|"ref")]} (shaperules)
+    guards: bool = False                                  # the caller compiles and strips type-guard lines (close)
 
     def __post_init__(self):
         self.parents = cbody.parents(self.body)
@@ -424,7 +425,10 @@ def _no_swap(site: Site, e: Expr) -> bool:
 
 def r_operand_swap(site: Site):
     """Between plain operands source order sets the operand order; a compound operand named in a
-    local is plain again."""
+    local is plain again. An operator a class overloads need not commute: for a caller that compiles type
+    guards (`site.guards`) an operand whose type the text does not show brings `scalar_guard`, a compile
+    error for a class; the judge checks every other caller's result the same way (mathguard.py)."""
+    kinds = None
     for e in exprs_of(site):
         if e.kind == "unary" and e.op == "&" and e.kids[0].kind == "index":
             base, sub = e.kids[0].kids                  # `&a[i]` is `a + i`: its add takes the base first
@@ -434,17 +438,31 @@ def r_operand_swap(site: Site):
         if e.kind != "binary" or e.op not in COMM_OPS or _no_swap(site, e):
             continue
         a, b = e.kids
-        yield f"{site.text(e)} -> {swapped(site, e)}", [(e.start, e.end, swapped(site, e))]
+        s = site.stmt_of(e)
+        lead: list[tuple[int, int, str]] = []
+        if site.guards:                                 # an operand that may be a class: the swap compiles only for scalars
+            kinds = declared_kinds(site) if kinds is None else kinds
+            unknown = [site.text(o) for o in (a, b) if number_kind(site, o, kinds) == "unknown"]
+            if unknown:
+                if s is None or not site.in_block(s):
+                    continue
+                lead = [(s.start, s.start, f"{scalar_guard(unknown)}\n{cbody.indent_at(site.src, s.start)}")]
+        yield f"{site.text(e)} -> {swapped(site, e)}", lead + [(e.start, e.end, swapped(site, e))]
         if plain(a) and plain(b):
             continue
-        s = site.stmt_of(e)
         if s is None or s.kind in ("for", "while", "do") or _guarded(site, s, e):
             continue
         for part, other in ((a, b), (b, a)):
             if plain(part) or not pure(part) or not pure(other):
                 continue
-            name = site.fresh("t")
             part = part.kids[0] if part.kind == "paren" else part
+            shared = _named_copy(site, s, part)
+            if shared is not None:                      # this block already names the expression: read that local,
+                for first, second in ((shared, site.text(other)), (site.text(other), shared)):   # never a second copy
+                    yield (f"{site.text(part)} read from its copy {shared}: {first} {e.op} {second}",
+                           lead + [(e.start, e.end, f"{first} {e.op} {second}")])
+                continue
+            name = site.fresh("t")
             types = [f"__typeof__({site.text(part)})"]
             if part.kind == "cast" and SMALL_INT.match(site.src[part.type_span[0]:part.type_span[1]].strip()):
                 types.append("int")                     # a converted small integer kept as an int
@@ -456,7 +474,28 @@ def r_operand_swap(site: Site):
                     decl += [(s.start, s.start, f"{name} = {site.text(part)};\n{cbody.indent_at(site.src, s.start)}")]
                 for first, second in ((name, site.text(other)), (site.text(other), name)):
                     yield (f"named {site.text(part)} as {'int ' if typ == 'int' else ''}{name}: {first} {e.op} {second}",
-                           decl + [(e.start, e.end, f"{first} {e.op} {second}")])
+                           lead + decl + [(e.start, e.end, f"{first} {e.op} {second}")])
+
+
+def _named_copy(site: Site, s: Stmt, part: Expr) -> str | None:
+    """The `__typeof__(E) tN = E;` local of s's block, declared before s, that already holds `part`'s
+    expression, when no statement in between assigns one of the expression's names."""
+    p = site.parents.get(id(s))
+    if p is None or p[0].kind != "block":
+        return None
+    want = "".join(site.text(part).split())
+    names = set(cbody.names(part))
+    found = None
+    for k in p[0].kids[:p[1]]:
+        if found is not None and _writes(site, k) & names:
+            found = None
+        if k.kind == "decl" and k.decl is not None and len(k.decl.declarators) == 1:
+            d = k.decl.declarators[0]
+            typ = "".join(site.src[k.decl.type_start:k.decl.type_end].split())
+            if d.init is not None and d.init_kind == "=" and typ == f"__typeof__({want})" \
+                    and "".join(site.text(d.init).split()) == want:
+                found = d.name
+    return found
 
 
 SMALL_INT = re.compile(r"^(?:(?:un)?signed\s+)?(?:char|short)(?:\s+int)?$|^(?:u8|s8|u16|s16|bool)$")
@@ -507,22 +546,125 @@ def r_compare_flip(site: Site):
             yield f"{site.text(e)} -> {site.text(e.kids[0])} == 0", [(e.start, e.end, f"{site.text(e.kids[0])} == 0")]
 
 
+GUARD = "/* dk-guard */"       # ends a search-only line with no code (sourcemoves.strip_guards removes them)
+_FLOAT_NUM = re.compile(r"(?:\d+\.\d*|\.\d+|\d+(?:\.\d*)?[eE][-+]?\d+|\d+[fF])[fFlL]?")
+_FLOAT_TYPE = re.compile(r"\b(?:float|double|f32|f64)\b")
+_INT_TYPE = re.compile(r"\b(?:int|unsigned|signed|short|long|char|bool|size_t|[su](?:8|16|32|64))\b")
+
+
+def _type_kind(base: str, ptr: str = "", array: str = "") -> str:
+    """"int" (an integer or a pointer), "float", or "unknown" (a typedef or class) for a declared type."""
+    if "*" in ptr or array:
+        return "int"
+    return "float" if _FLOAT_TYPE.search(base) else "int" if _INT_TYPE.search(base) else "unknown"
+
+
+def declared_kinds(site: Site) -> dict[str, str]:
+    """name -> "int" | "float" | "unknown" for the function's parameters and locals, from their declarations."""
+    kinds: dict[str, str] = {}
+    src = site.src
+    lo = max(src.rfind(";", 0, site.body.start), src.rfind("}", 0, site.body.start)) + 1
+    head = src[lo:site.body.start]
+    if "(" in head:
+        depth, at = 0, head.index("(")
+        for i in range(at, len(head)):
+            depth += (head[i] == "(") - (head[i] == ")")
+            if depth == 0:
+                for param in head[at + 1:i].split(","):
+                    m = re.match(r"\s*(.*?)([*&\s]+)([A-Za-z_]\w*)\s*((?:\[[^\]]*\])*)\s*$", param, re.S)
+                    if m:
+                        kinds[m[3]] = _type_kind(m[1], m[2], m[4])
+                break
+    for s in cbody.statements(site.body):
+        for d in (s, s.init) if s.kind == "for" else (s,):
+            if d is not None and d.decl is not None:
+                base = d.decl.base_type(src)
+                for dec in d.decl.declarators:
+                    kind = _type_kind(base, dec.ptr, dec.array)
+                    kinds[dec.name] = kind if kinds.get(dec.name, kind) == kind else "unknown"   # two scopes disagree
+    return kinds
+
+
+def number_kind(site: Site, e: Expr, kinds: dict[str, str]) -> str:
+    """Is this operand an integer or pointer ("int"), floating point ("float"), or not known from the text
+    ("unknown": a member, a call, a typedef'd local)?"""
+    def both(parts: list[Expr]) -> str:
+        got = {number_kind(site, k, kinds) for k in parts}
+        return "float" if "float" in got else "unknown" if "unknown" in got else "int"
+    k = e.kind
+    if k == "num":
+        return "float" if _FLOAT_NUM.fullmatch(site.text(e)) else "int"
+    if k in ("chr", "sizeof", "str"):
+        return "int"
+    if k == "name":
+        return kinds.get(site.text(e), "unknown")
+    if k in ("paren", "postfix"):
+        return number_kind(site, e.kids[0], kinds)
+    if k == "cast" and e.type_span is not None:
+        typ = site.src[e.type_span[0]:e.type_span[1]]
+        return _type_kind(typ, "*" if "*" in typ else "")
+    if k == "unary":
+        return "int" if e.op in ("!", "~", "&") else number_kind(site, e.kids[0], kinds) if e.op in ("-", "+") else "unknown"
+    if k == "binary":
+        if e.op in ("==", "!=", "<", ">", "<=", ">=", "&&", "||", "%", "<<", ">>", "&", "|", "^"):
+            return "int"
+        return both(e.kids)
+    if k == "ternary":
+        return both(e.kids[1:])
+    return "unknown"
+
+
+def int_guard(operands: list[str]) -> str:
+    """A line with no code that compiles only when every operand is an integer or a pointer: a floating
+    value cannot be cast to a pointer (checked on the compiler in C and C++). One line whatever the operand
+    spans in the source (the guard is found and stripped by line)."""
+    return "(void)sizeof(" + " + ".join(f"sizeof((char*)({' '.join(o.split())}))" for o in operands) + f"); {GUARD}"
+
+
+def scalar_guard(operands: list[str]) -> str:
+    """A line with no code that compiles only when every operand is a number or a pointer: a class value
+    has no conversion to an integer (a class that defines one passes: nothing in the text tells)."""
+    return "(void)sizeof(" + " + ".join(f"sizeof((int)({' '.join(o.split())}))" for o in operands) + f"); {GUARD}"
+
+
 def r_reassociate(site: Site):
-    """`a + b + K` vs `a + (b + K)`: association sets which add comes first."""
+    """`a + b + K` vs `a + (b + K)`: association sets which add comes first. Integers and pointers only:
+    regrouping or reordering a floating-point `+` or `*` changes the result (rounding), so an operand that
+    is floating point by its literal or declaration gives no candidate, and one whose type the text does not
+    show (a member, a call) gives a candidate only to a caller that compiles type guards (`site.guards`): the
+    candidate then carries `int_guard` and is a compile error when an operand is floating point."""
+    kinds = None
     for e in exprs_of(site):
         if e.kind != "binary" or e.op not in ("+", "*", "&", "|", "^"):
             continue
         a, b = e.kids
+        found = []
         if a.kind == "binary" and a.op == e.op:
             x, y = a.kids
-            new = f"{site.text(x)} {e.op} ({site.text(y)} {e.op} {site.text(b)})"
-            yield f"{site.text(e)} -> {new}", [(e.start, e.end, new)]
-            new = f"{site.text(x)} {e.op} {site.text(b)} {e.op} {site.text(y)}"
-            yield f"{site.text(e)} -> {new}", [(e.start, e.end, new)]
+            found.append((f"{site.text(x)} {e.op} ({site.text(y)} {e.op} {site.text(b)})", (x, y, b)))
+            found.append((f"{site.text(x)} {e.op} {site.text(b)} {e.op} {site.text(y)}", (x, y, b)))
         if b.kind == "paren" and b.kids[0].kind == "binary" and b.kids[0].op == e.op:
             y, z = b.kids[0].kids
-            new = f"{site.text(a)} {e.op} {site.text(y)} {e.op} {site.text(z)}"
-            yield f"{site.text(e)} -> {new}", [(e.start, e.end, new)]
+            found.append((f"{site.text(a)} {e.op} {site.text(y)} {e.op} {site.text(z)}", (a, y, z)))
+        for new, operands in found:
+            lead: tuple[int, str] | None = None
+            if e.op in ("+", "*"):
+                kinds = declared_kinds(site) if kinds is None else kinds
+                got = {number_kind(site, o, kinds) for o in operands}
+                if "float" in got:
+                    continue                                    # floating-point math: never regrouped
+                if "unknown" in got:
+                    s = site.stmt_of(e)
+                    if not site.guards or s is None or not site.in_block(s):
+                        continue
+                    lead = (s.start, f"{int_guard([site.text(o) for o in operands])}\n{cbody.indent_at(site.src, s.start)}")
+            label = f"{site.text(e)} -> {new}"
+            if lead is None:
+                yield label, [(e.start, e.end, new)]
+            elif lead[0] == e.start:
+                yield label, [(e.start, e.end, lead[1] + new)]
+            else:
+                yield label, [(lead[0], lead[0], lead[1]), (e.start, e.end, new)]
 
 
 HALVES = {"0.5": "2.0", "0.25": "4.0", "0.125": "8.0", "2.0": "0.5", "4.0": "0.25", "8.0": "0.125", "2": "0.5"}
@@ -973,8 +1115,10 @@ def r_split_init(site: Site):
 
 
 def r_cast_call(site: Site):
-    """An inline's result tested in r3 and only then copied to a saved register: a cast on the call,
-    even a redundant one (`T* p = (T*)f(w);`)."""
+    """A cast on a call's result changes where the compiler keeps it (`T* p = (T*)f(w);` tests the inline's
+    result in r3 and only then copies it to a saved register). The search only drops such a cast: putting
+    one on a call that already returns `T*` is a device (the judge refuses it), and a cast that converts
+    is the author's to write."""
     for s in stmts_of(site, "decl"):
         if len(s.decl.declarators) != 1:
             continue
@@ -982,9 +1126,7 @@ def r_cast_call(site: Site):
         if d.init is None or d.init_kind != "=" or not d.ptr.startswith("*"):
             continue
         typ = site.src[s.decl.type_start:s.decl.type_end].replace("static", "").strip() + d.ptr
-        if d.init.kind == "call":
-            yield f"({typ}) on {d.name}'s call", [(d.init.start, d.init.start, f"({typ})")]
-        elif d.init.kind == "cast" and d.init.kids[0].kind == "call":
+        if d.init.kind == "cast" and d.init.kids[0].kind == "call":
             yield f"cast on {d.name}'s call dropped", [(d.init.start, d.init.end, site.text(d.init.kids[0]))]
 
 
@@ -1225,8 +1367,8 @@ RULES: list[Rule] = [
          "`bool b = a || c;`, not `bool b = false; if (a || c) b = true;`", ("zero", "regs", "branch", "count"), r_flag_form),
     Rule("assign-in-condition", "A value loaded into r3 and copied (`cmplwi r3, 0; mr r31, r3`) where the target loads it straight",
          "`if ((p = g) != 0)`; `T* p = g; if (p != 0)` makes the copy", ("regs", "count"), r_assign_in_condition),
-    Rule("cast-call", "An inline's result tested in r3 and then copied to a saved register",
-         "a cast on the inline call, even a redundant one: `T* p = (T*)f(w);`", ("regs", "count"), r_cast_call),
+    Rule("cast-call", "An inline's result copied to a saved register after its test where the target loads it straight",
+         "drop the cast on the call's result: `T* p = f(w);` for `T* p = (T*)f(w);`", ("regs", "count"), r_cast_call),
     Rule("compare-cast", "`lbz; cmpwi` vs `lbz; cmplwi`; `cmpw` vs `cmplw`", "`(int)c == 3` vs `c == 3`", ("signed",), r_compare_cast),
     Rule("statement-order", "Loads or stores scheduled in another order; a store the target keeps ahead of a load",
          "the statements in the target's order (independent neighbours swapped)", ("order", "stack", "regs"),
@@ -1251,6 +1393,10 @@ from .giantmoves import RULES as _SCOPE_RULES   # noqa: E402 (scope rows: T49 ca
 
 RULES += _SCOPE_RULES
 BY_NAME = {r.name: r for r in RULES}
+
+from .sourcemoves import RULES as SOURCE_RULES   # noqa: E402 (`close --moves source`: hand finds as moves, T75)
+
+BY_NAME.update({r.name: r for r in SOURCE_RULES})   # by name for --skip and the tests; not in the default table
 
 
 SPECIFIC = ("landing", "mask", "stack")       # symptoms few rows show and few rules answer

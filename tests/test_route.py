@@ -91,7 +91,7 @@ class RowsTest(unittest.TestCase):
         self.assertEqual((rows["w"]["class"], rows["w"]["worker"]), ("compiler-version", "blocked"))
         self.assertIn("GC/1.3.2 C++", rows["w"]["why"])
         self.assertEqual((rows["g"]["class"], rows["g"]["worker"]), ("giant", "claude"))
-        self.assertEqual((rows["n"]["class"], rows["n"]["worker"]), ("fresh", "lora"))
+        self.assertEqual((rows["n"]["class"], rows["n"]["worker"]), ("fresh", "claude"))   # no lora until the gate
         self.assertEqual(rows["r"]["data_open"], [".sdata2"])
         s = route.summary(list(rows.values()))
         self.assertEqual(s["functions"], 6)
@@ -103,10 +103,35 @@ class RowsTest(unittest.TestCase):
         self.assertEqual(rows[0]["class"], "near-shape")
         self.assertIn("no object to diff", rows[0]["why"])
 
+    def test_with_the_commit_guard_off_a_frozen_function_keeps_its_worker(self):
+        frozen = {("main/game/a", "f"): "eval-a"}
+        on = route.route_rows([fn("f", 0x40, 95.0)], {}, {}, {}, frozen=frozen)[0]
+        self.assertEqual((on["worker"], on["guarded"], on["frozen"]), ("frozen", True, "eval-a"))
+        self.assertIn("FROZEN", on["why"])
+        off = route.route_rows([fn("f", 0x40, 95.0)], {}, {}, {}, frozen=frozen, guard=False)[0]
+        self.assertEqual((off["worker"], off["guarded"], off["frozen"]), (route.WORKER[off["class"]], False, "eval-a"))
+        self.assertIn("open to decompile", off["why"])
+        self.assertFalse(off["fresh"])                             # still no input for training or the queues
+
+    def test_frozen_only_lists_units_whose_open_functions_are_all_frozen(self):
+        fns = [fn("a1", 0x40, 95.0, unit="main/all"), fn("a2", 0x80, 50.0, unit="main/all"),
+               fn("m1", 0x40, 95.0, unit="main/mixed"), fn("m2", 0x40, 95.0, unit="main/mixed"),
+               fn("n1", 0x40, 95.0, unit="main/none"), fn("b1", 0x200, 99.0, unit="main/big")]
+        frozen = {("main/all", "a1"): "eval-a", ("main/all", "a2"): "eval-b", ("main/mixed", "m1"): "eval-a",
+                  ("main/big", "b1"): "eval-a"}
+        units = route.frozen_only(route.route_rows(fns, {}, {}, {}, frozen=frozen, guard=False))
+        self.assertEqual([(u["unit"], u["functions"], u["bytes"], u["sets"]) for u in units],
+                         [("main/big", 1, 0x200, ["eval-a"]), ("main/all", 2, 0xC0, ["eval-a", "eval-b"])])
+        self.assertEqual([f["function"] for f in units[1]["open"]], ["a1", "a2"])
+        text = "\n".join(route.render_frozen_only(units, False))
+        self.assertIn("2 unit(s) whose open functions are all in a frozen set (3 function(s), 0x2C0 bytes)", text)
+        self.assertIn("guard is off", text)
+        self.assertIn("guard is ON", route.render_frozen_only(units, True)[0])
+
     def test_select_by_class_or_worker(self):
         rows = route.route_rows([fn("f", 0x40, 95.0), fn("n", 0x40, 0.0), fn("g", 0x800, 1.0)], {}, {}, {})
         self.assertEqual([r["function"] for r in route.select(rows, "fresh")], ["n"])
-        self.assertEqual([r["function"] for r in route.select(rows, "lora,claude")], ["f", "n", "g"])
+        self.assertEqual([r["function"] for r in route.select(rows, "cpu,claude")], ["f", "n", "g"])
         self.assertEqual(len(route.select(rows, "")), 3)
         with self.assertRaises(ValueError):
             route.select(rows, "nope")
@@ -185,7 +210,7 @@ class CommandTest(unittest.TestCase):
         doc = json.loads(out)
         self.assertEqual(rc, 0)
         self.assertEqual([(r["function"], r["class"], r["worker"]) for r in doc["rows"]],
-                         [("near", "near-register", "cpu"), ("fresh", "fresh", "lora")])
+                         [("near", "near-register", "cpu"), ("fresh", "fresh", "claude")])
         self.assertEqual(doc["functions"], 2)
         self.assertEqual(doc["workers"]["cpu"]["functions"], 1)
 

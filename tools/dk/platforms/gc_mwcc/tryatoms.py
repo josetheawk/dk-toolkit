@@ -213,7 +213,8 @@ class Scorer:
         try:
             obj, err = compile_variant(self.cfg, self.unit, row.text, work)
             if obj is None:
-                row.error = " / ".join((err.strip().splitlines() or ["compile error"])[-2:])[:160]
+                from .matching import compile_errors
+                row.error = " / ".join(compile_errors(err, 2))[:300]
                 return
             s = score(self.cfg, self.unit["name"], self.cfg.root / self.unit["target_path"], obj)
             row.code = code_of(obj, self.symbol)
@@ -384,6 +385,11 @@ def run_atoms(cfg, args, unit: dict, src: str, span: tuple[int, int], variant_te
                 batch(cands)
         ranked = sorted((r for r in rows if not r.error), key=lambda r: r.key)
         report(rows, ranked, atoms, base, args.oracle, args.top)
+        from ...core import attempts                    # shared with every worktree: nobody compiles these again blind
+        from .trycmd import attempt_key
+        attempts.record(cfg.root, args.function, "try", [
+            {"key": attempt_key(r.text, args.function), "percent": None if r.error else r.percent, "what": describe(r, atoms)}
+            for r in rows if r.atoms], base.percent)
         if args.json:
             import json
             Path(args.json).write_text(json.dumps(to_json(rows, atoms, base), indent=1) + "\n")

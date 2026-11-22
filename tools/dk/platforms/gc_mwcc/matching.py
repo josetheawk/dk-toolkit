@@ -121,8 +121,8 @@ def retarget(command: str, out_dir: Path, compiler: str | None = None, extra_fla
     return out
 
 
-def run_compile(cfg: Config, args: list[str]) -> tuple[bool, str]:
-    proc = subprocess.run(args, cwd=cfg.root, capture_output=True, text=True)
+def run_compile(cfg: Config, args: list[str], cwd: Path | None = None) -> tuple[bool, str]:
+    proc = subprocess.run(args, cwd=cwd or cfg.root, capture_output=True, text=True)
     text = "\n".join(line for line in (proc.stdout + proc.stderr).splitlines()
                      if "Usage Warning" not in line and "Specified directory" not in line)
     return proc.returncode == 0, text.strip()
@@ -1125,7 +1125,28 @@ def zero_filled_layout(target: Elf, base: Elf, weak: dict[str, list[tuple[int, i
     return out
 
 
-def render(s: UnitScore) -> list[str]:
+PRE_EXISTING = "pre-existing (also at HEAD in main)"
+
+
+def main_layout_problems(cfg: Config, unit: dict) -> set[str] | None:
+    """The layout problems of the unit's object as the main checkout last built it; None in the main checkout
+    itself or when it has no object for the unit."""
+    from ...core.isolated import main_worktree
+    main = main_worktree(cfg.root)
+    try:
+        if main.resolve() == cfg.root.resolve():
+            return None
+        base, target = main / unit["base_path"], main / unit["target_path"]
+        if not base.is_file() or not target.is_file():
+            return None
+        return set(score(cfg, unit["name"], target, base).layout_problems)
+    except (MatchError, OSError, KeyError):
+        return None
+
+
+def render(s: UnitScore, known_layout: set[str] | None = None) -> list[str]:
+    """known_layout: the layout problems the main checkout's own build of the unit shows (None: not compared).
+    A problem also there is labelled pre-existing: this worktree's edits did not cause it."""
     lines = [f"unit {s.unit}"]
     for f in s.functions:
         lines.append(f"  {f.percent:7.2f}%  {f.name:<50} 0x{f.size:X}")
@@ -1140,12 +1161,36 @@ def render(s: UnitScore) -> list[str]:
     if s.data_problems:
         lines.append("  vtables: MISMATCH (a slot points at another function: an override in the wrong slot?)")
         lines += [f"    {p}" for p in s.data_problems]
-    lines.append("  layout: " + ("OK" if not s.layout_problems else "MISMATCH"))
-    lines += [f"    {p}" for p in s.layout_problems]
+    old = [p for p in s.layout_problems if known_layout and p in known_layout]
+    label = "" if not old else f" {PRE_EXISTING}" if len(old) == len(s.layout_problems) else \
+        f" ({len(old)} of {len(s.layout_problems)} {PRE_EXISTING}, the others are new here)"
+    lines.append("  layout: " + ("OK" if not s.layout_problems else "MISMATCH" + label))
+    lines += [f"    {p}" + (f"  [{PRE_EXISTING}]" if p in old and len(old) != len(s.layout_problems) else "")
+              for p in s.layout_problems]
     lines += [f"  link: {n}" for n in s.link_notes[:8]]
     if len(s.link_notes) > 8:
         lines.append(f"  link: … {len(s.link_notes) - 8} more")
     return lines
+
+
+_ERROR_BLOCK = re.compile(r"^#\s+(?P<line>\d+): ?(?P<source>.*)\n#\s+(?:Error|Warning):[ \t]*\^*[ \t]*\n(?P<message>(?:#   (?!Too many errors).*\n?)*)", re.M)
+
+
+def compile_errors(output: str, limit: int = 3) -> list[str]:
+    """The compiler's own messages from its output, one line each: `line N: message  (the source line)`,
+    with the file when the output names one per error. The output's last lines only say that it stopped
+    ("Too many errors printed", "User break, cancelled"); when no error block is found they are returned."""
+    out = []
+    files = [(m.start(), m[1].strip().replace("\\", "/")) for m in re.finditer(r"^#\s+File: (.*)$", output, re.M)]
+    for m in _ERROR_BLOCK.finditer(output):
+        message = " ".join(l[1:].strip() for l in m["message"].splitlines() if l[1:].strip())
+        name = next((f for at, f in reversed(files) if at < m.start()), "")
+        where = f"{name.rsplit('/', 1)[-1]} line {m['line']}" if name.endswith((".h", ".hpp", ".inc")) else f"line {m['line']}"
+        out.append(f"{where}: {message or 'error'}  ({m['source'].strip()})")
+    if out:
+        return out[:limit]
+    tail_lines = [l.strip() for l in output.strip().splitlines() if l.strip()]
+    return tail_lines[-limit:] or ["compile error"]
 
 
 def unit_commit_paths(cfg: Config, unit: dict) -> list[str]:

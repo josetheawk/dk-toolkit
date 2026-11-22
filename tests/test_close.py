@@ -13,6 +13,7 @@ class FakeCfg:
     def __init__(self, root: Path):
         self.root = root
         self.quality = {"forbidden": []}
+        self.platform_options = {}
 
 
 class FakeCloser(Closer):
@@ -58,10 +59,10 @@ class SearchTest(unittest.TestCase):
         self.assertIn("return b + a;", r.text)
 
     def test_named_operand_gets_its_real_type_before_the_final_check(self):
-        want = lambda t: 100.0 if ("t0 + b" in t) else 90.0
+        want = lambda t: 100.0 if ("t0 + b" in t or "value + b" in t) else 90.0
         r = FakeCloser(SRC, want, types={"t0": "int"}).run()
         self.assertTrue(r.exact)
-        self.assertIn("    int t0 = a * 2;\n    return t0 + b;", r.text)
+        self.assertIn("    int value = a * 2;\n    return value + b;", r.text)   # the placeholder named from its type
         self.assertNotIn("__typeof__", r.text)
 
     def test_no_type_in_the_debug_info_means_rejected(self):
@@ -109,11 +110,48 @@ class SameTypeCastGateTest(unittest.TestCase):
         before = UnitScore("u", [FunctionScore("f__Fii", 8, 90.0)])
         return c.final_check(e, self.BEFORE, before)[0].reasons
 
-    def test_a_cast_to_its_own_type_that_steers_the_code_is_rejected(self):
-        self.assertEqual(self.reasons(True), ["cast to its own type changes the code (Ns::NpcBase*)g->NthFollower(a)"])
+    FLAG = "cast of a call's result to the type the call already returns (Ns::NpcBase*)g->NthFollower(a)"
 
-    def test_one_without_effect_is_left_to_the_review(self):
-        self.assertEqual(self.reasons(False), [])
+    def test_a_cast_of_a_call_to_its_own_type_that_steers_the_code_is_rejected(self):
+        self.assertEqual(self.reasons(True), [self.FLAG])
+
+    def test_one_without_effect_is_rejected_too(self):
+        self.assertEqual(self.reasons(False), [self.FLAG])           # a no-op on a call only steers: never handed back
+
+
+class TidyTest(unittest.TestCase):
+    """What two moves together leave behind goes, but only when the function's code stays the same."""
+    SRC = ("int f(int a, int b) {\n    int spare;\n    __typeof__(a * b) t0 = a * b;\n    int x = t0 + 1;\n"
+           "    __typeof__(a * b) t1 = a * b;\n    return x + t1;\n}\n")
+    START = "int f(int a, int b) {\n    int spare;\n    spare = a * b;\n    int x = spare + 1;\n    return x + spare;\n}\n"
+
+    def closer(self, code_of):
+        c = FakeCloser(self.START, lambda t: 99.0)
+        plain = c.evaluate
+
+        def evaluate(text, slot):
+            e = plain(text, slot)
+            e.code = code_of(text)
+            return e
+        c.evaluate = evaluate
+        return c
+
+    def test_edits_that_keep_the_code_are_kept(self):
+        c = self.closer(lambda text: "same")
+        got = c.tidy(c.evaluate(self.SRC, 0), self.START)
+        self.assertEqual(got.text, "int f(int a, int b) {\n    __typeof__(a * b) t0 = a * b;\n    int x = t0 + 1;\n    return x + t0;\n}\n")
+        self.assertEqual(got.percent, 99.0)
+
+    def test_an_edit_that_changes_the_code_is_not(self):
+        c = self.closer(lambda text: "merged" if "t1" not in text else "copies")       # merging the copies moves code
+        got = c.tidy(c.evaluate(self.SRC, 0), self.START)
+        self.assertIn("t1 = a * b", got.text)                                          # the copies stay
+        self.assertNotIn("int spare", got.text)                                        # the dead declaration still goes
+
+    def test_without_a_code_hash_nothing_is_touched(self):
+        c = FakeCloser(self.START, lambda t: 99.0)
+        e = c.evaluate(self.SRC, 0)
+        self.assertIs(c.tidy(e, self.START), e)
 
 
 class HelperTest(unittest.TestCase):
@@ -152,8 +190,182 @@ class ReadPairsTests(unittest.TestCase):
                          [("u", "f")])
 
 
+
+class SourceChangedDuringRunTest(unittest.TestCase):
+    """close searches on copies of the source as it was at the start: an edit made meanwhile is reported, and
+    --apply does not write over it."""
+
+    def setUp(self):
+        import tempfile
+        from tests.helpers import make_project
+        self._tmp = tempfile.TemporaryDirectory()
+        self.cfg = make_project(Path(self._tmp.name), files={
+            "src/air/wing.cpp": '#include "air/wing.h"\nint flap() { return 1; }\n',
+            "include/air/wing.h": "int flap();\n"})
+        self.unit = {"name": "main/air/wing", "metadata": {"source_path": "src/air/wing.cpp"}}
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def close(self, during, apply=True):
+        from unittest import mock
+        cfg, lines = self.cfg, []
+
+        class FakeCloser:
+            def __init__(self, *a, **k):
+                self.text = None
+
+            def run(self):
+                start = (cfg.root / "src/air/wing.cpp").read_text()
+                during()
+                return closecmd.Result("main/air/wing", "flap", 90.0, 100.0, exact=True, compiles=3, secs=2.0,
+                                       text=start.replace("return 1;", "return 2 - 1;"))
+        with mock.patch.object(closecmd, "Closer", FakeCloser):
+            res = closecmd.close_one(cfg, self.unit, "flap", closecmd.Options(), apply, log=lines.append)
+        return res, "\n".join(lines)
+
+    def test_no_edit_no_warning_and_the_result_is_applied(self):
+        res, out = self.close(lambda: None)
+        self.assertNotIn("warning", out)
+        self.assertTrue(res.applied)
+        self.assertIn("return 2 - 1;", (self.cfg.root / "src/air/wing.cpp").read_text())
+
+    def test_an_edit_of_the_source_is_reported_and_never_overwritten(self):
+        src = self.cfg.root / "src/air/wing.cpp"
+        res, out = self.close(lambda: src.write_text(src.read_text() + "// mine\n"))
+        self.assertIn("warning: src/air/wing.cpp changed while close ran", out)
+        self.assertIn("NOT applied: writing it would undo the edit made to src/air/wing.cpp", out)
+        self.assertIs(res.applied, False)
+        self.assertEqual(src.read_text(), '#include "air/wing.h"\nint flap() { return 1; }\n// mine\n')
+
+    def test_an_edit_of_an_included_header_is_reported_too(self):
+        header = self.cfg.root / "include/air/wing.h"
+        res, out = self.close(lambda: header.write_text("int flap();\nint glide();\n"), apply=False)
+        self.assertIn("warning: include/air/wing.h changed while close ran", out)
+        self.assertIsNone(res.applied)
+
+    def test_snapshot_sees_content_not_timestamps(self):
+        import os
+        src = self.cfg.root / "src/air/wing.cpp"
+        before = closecmd.snapshot([src, self.cfg.root / "missing.h"])
+        os.utime(src, (1, 1))
+        self.assertEqual(closecmd.changed_since(before), [])
+        (self.cfg.root / "missing.h").write_text("now here\n")
+        self.assertEqual(closecmd.changed_since(before), [self.cfg.root / "missing.h"])
+
+
+class MixDealTest(unittest.TestCase):
+    """--moves mix: one candidate per generator in turn, repeats and explored sources skipped."""
+
+    def test_round_robin_no_generator_fills_the_slots(self):
+        gens = {"oracle": [("o", "o1", "O1"), ("o", "o2", "O2"), ("o", "o3", "O3")],
+                "source": [("s", "s1", "S1")], "solver": [], "table": [("t", "t1", "T1"), ("t", "t2", "T2")]}
+        out = closecmd.deal(gens, set(), set(), 5)
+        self.assertEqual([x[2] for x in out], ["O1", "S1", "T1", "O2", "T2"])
+
+    def test_skips_seen_and_explored(self):
+        gens = {"oracle": [("o", "a", "A"), ("o", "b", "B")], "source": [("s", "a", "A"), ("s", "c", "C")]}
+        seen = {"B"}
+        out = closecmd.deal(gens, seen, {closecmd._sha("C")}, 10)
+        self.assertEqual([x[2] for x in out], ["A"])
+        self.assertIn("A", seen)
+
+    def test_order_hook_reorders_only_the_dealt(self):
+        gens = {"a": [("x", "1", "1"), ("x", "2", "2")], "b": [("y", "3", "3")]}
+        out = closecmd.deal(gens, set(), set(), 2, order=lambda xs: list(reversed(xs)))
+        self.assertEqual([x[2] for x in out], ["3", "1"])
+
+    def test_mix_mode_proposals_use_every_generator(self):
+        import os
+        from unittest import mock
+        with mock.patch.dict(os.environ, {"DK_ORACLE": ""}):
+            c = FakeCloser("int f(int a, int b) { return a + b; }\n", lambda t: 50.0, moves="mix")
+        self.assertIsNone(c.oracle_cmd)                  # no oracle configured: mix still runs (fuzzy % ranks)
+        c.generators = lambda e, site: {"oracle": [("oracle:x", "o", "O")], "source": [("copy-modify", "s", "S")],
+                                        "solver": [("rank-solver", "r", "R")], "table": [("t", "t", "T")]}
+        c.site = lambda e: object()
+        out = c.proposals(Eval("", 50.0, 1, rewrites.Symptoms(), None), set())
+        self.assertEqual([x[0] for x in out], ["oracle:x", "copy-modify", "rank-solver", "t"])
+
+
+class FixScoreTest(unittest.TestCase):
+    """close --fixes: per-move counts from the search, the found-again score, the status line."""
+
+    def test_the_search_counts_candidates_compiles_and_gains_per_move(self):
+        c = FakeCloser("int f(int a, int b) {\n    return a + b;\n}\n", lambda t: 100.0 if "b + a" in t else 90.0)
+        r = c.run()
+        self.assertTrue(r.exact)
+        rule = r.rules[0]
+        cands, compiled, gains = r.moves[rule]
+        self.assertGreaterEqual(cands, compiled)
+        self.assertGreaterEqual(compiled, 1)
+        self.assertEqual(gains, 1)
+        self.assertLessEqual(sum(v[1] for v in r.moves.values()), r.compiles)   # + probes with the unit's flags
+
+    def test_score_and_table(self):
+        rows = [{"exact": True, "rules": ["swap", "swap"], "compiles": 10, "secs": 1800,
+                 "moves": {"swap": [5, 4, 2], "named": [3, 3, 0]}},
+                {"exact": False, "rules": [], "compiles": 6, "secs": 1800, "moves": {"named": [6, 6, 1]}},
+                {"exact": False, "error": "already exact"}]
+        sc = closecmd.fix_score(rows, "mix", 4)
+        self.assertEqual((sc["found"], sc["n"], sc["not_run"], sc["compiles"]), (1, 2, 2, 16))
+        self.assertAlmostEqual(sc["hours"], 1.0)
+        self.assertEqual(list(sc["moves"]), ["swap", "named"])          # exacts first
+        self.assertEqual(sc["moves"]["swap"], {"candidates": 5, "compiles": 4, "gains": 2, "exacts": 1})
+        self.assertEqual(sc["moves"]["named"]["gains"], 1)
+        table = closecmd.move_table(sc["moves"])
+        self.assertEqual(table[2], "| swap | 5 | 4 | 2 | 1 |")
+
+    def test_status_line_reads_the_standing_score(self):
+        import json
+        import os
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"DK_LLM_DATA": d}):
+            self.assertIsNone(closecmd.score_line(FakeCfg(Path(d))))
+            (Path(d) / closecmd.FIX_SCORE).write_text(json.dumps({"found": 3, "n": 9, "moves_mode": "mix", "time": "t"}))
+            self.assertIn("found again 3 of 9", closecmd.score_line(FakeCfg(Path(d))))
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class OracleKeyLowerBestTest(SourceChangedDuringRunTest):
+    """Under the oracle's ranking key the best state can rank above the start with a lower percent."""
+
+    def close_with(self, best, apply_best=True):
+        from unittest import mock
+        cfg, lines = self.cfg, []
+
+        class FakeCloser:
+            def __init__(self, *a, **k):
+                self.text = None
+
+            def run(self):
+                start = (cfg.root / "src/air/wing.cpp").read_text()
+                return closecmd.Result("main/air/wing", "flap", 99.72, best, compiles=60, secs=2.0, best_reasons=[],
+                                       labels=["move"], text=start.replace("return 1;", "return 2 - 1;"))
+        with mock.patch.object(closecmd, "Closer", FakeCloser):
+            res = closecmd.close_one(cfg, self.unit, "flap", closecmd.Options(), False, log=lines.append,
+                                     apply_best=apply_best)
+        return res, "\n".join(lines)
+
+    def test_a_lower_best_is_never_worded_as_a_gain_nor_applied(self):
+        res, out = self.close_with(99.56)
+        self.assertIn("better by rules, lower by percent (99.56%, start 99.72%", out)
+        self.assertNotIn("best 99.56% (was", out)
+        self.assertNotIn("applied to", out)
+        self.assertNotIn("best source written", out)
+        self.assertIn("return 1;", (self.cfg.root / "src/air/wing.cpp").read_text())
+
+    def test_a_higher_best_keeps_the_plain_line(self):
+        res, out = self.close_with(99.80, apply_best=False)
+        self.assertIn("flap: best 99.80% (was 99.72%, 60 compiles, 2.0 s) with move", out)
+
+    test_no_edit_no_warning_and_the_result_is_applied = None      # the parent's setUp only, not its tests
+    test_an_edit_of_the_source_is_reported_and_never_overwritten = None
+    test_an_edit_of_an_included_header_is_reported_too = None
+    test_snapshot_sees_content_not_timestamps = None
 
 
 class TempsFallbackTest(unittest.TestCase):

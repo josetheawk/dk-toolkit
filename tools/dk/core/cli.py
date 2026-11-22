@@ -6,7 +6,7 @@ import argparse
 import sys
 
 from .. import platforms
-from . import briefcmd, build, committools, doclint, floor, nextcmd, progress, quality, retro, rmcmd, setup, site, status, testcmd, toolkitcmd, usage, usagecmd, verifyhead, worktreecmd
+from . import briefcmd, build, committools, doclint, floor, nextcmd, preregcmd, progress, quality, retro, rmcmd, setup, site, status, testcmd, toolkitcmd, usage, usagecmd, verifyhead, waitcmd, worktreecmd
 from .command import GROUPS, USAGE, Command
 from .config import ConfigError, load
 from .util import project_lock
@@ -30,6 +30,8 @@ CORE_COMMANDS: list[Command] = [
     briefcmd.COMMAND,
     site.COMMAND,
     usagecmd.COMMAND,
+    waitcmd.COMMAND,
+    preregcmd.COMMAND,
 ]
 
 

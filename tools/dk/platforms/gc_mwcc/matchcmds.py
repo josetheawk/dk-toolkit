@@ -16,6 +16,9 @@ from .matching import (MatchError, UnitScore, compile_command, load_objdiff_unit
 
 
 def run_check(cfg: Config, args: argparse.Namespace) -> int:
+    if args.includers:
+        from . import includers
+        return includers.run(cfg, args.includers, args.baseline, args.jobs)
     if args.all:
         return run_check_all(cfg, args.near)
     if not args.target:
@@ -46,7 +49,8 @@ def run_check(cfg: Config, args: argparse.Namespace) -> int:
         if args.function:
             proof = function_proof(cfg, unit, cfg.root / unit["base_path"], args.function)
 
-    for line in render(s):
+    from .matching import main_layout_problems
+    for line in render(s, main_layout_problems(cfg, unit) if s.layout_problems else None):
         print(line)
     from ...core.usage import note
     note(unit=unit["name"], exact_functions=sum(f.percent == 100.0 for f in s.functions),
@@ -198,24 +202,47 @@ def edited_elsewhere(cfg: Config, source: str) -> list[str]:
     return out
 
 
-def link_queue(cfg: Config, limit: int = 1) -> list[dict]:
-    """WIP units with at most `limit` open functions and what keeps each from linking, cheapest first."""
+def link_queue(cfg: Config, limit: int = 1, sort: str = "points") -> list[dict]:
+    """WIP units with at most `limit` open functions and what keeps each from linking. sort "points": most linked
+    points per open byte first (points = the unit's code as a percent of all code; open bytes = its open functions'
+    sizes, else the blockers' rough cost), "cost": fewest blockers, cheapest first."""
+    from ...core.progress import load_report
+    from .nightcmd import register_order_only
     units = [u for u in load_objdiff_units(cfg) if u.get("base_path") and not u["metadata"].get("complete")]
     scores = score_units(cfg, units)
+    report = load_report(cfg) or {}
+    total = float((report.get("measures") or {}).get("total_code") or 0) or None
+    regs_only = register_order_only(cfg)
     rows = []
     for u in units:
         s = scores.get(u["name"])
         if s is None or s.exact:
             continue
-        if sum(1 for f in s.functions if f.percent < 100.0) > limit:
+        open_fns = [f for f in s.functions if f.percent < 100.0]
+        if len(open_fns) > limit:
             continue
         blockers = link_blockers(s)
         if not blockers:
             continue
         source = u["metadata"].get("source_path", "")
-        rows.append({"unit": u["name"], "source": source, "cost": sum(c for _, c in blockers),
-                     "blockers": [b for b, _ in blockers], "edited_in": edited_elsewhere(cfg, source)})
-    return sorted(rows, key=lambda r: (len(r["blockers"]), r["cost"], r["unit"]))
+        code = sum(f.size for f in s.functions)
+        cost = sum(c for _, c in blockers)
+        rows.append({"unit": u["name"], "source": source, "cost": cost,
+                     "blockers": [b for b, _ in blockers], "edited_in": edited_elsewhere(cfg, source),
+                     "code": code, "points": round(100.0 * code / total, 3) if total else None,
+                     "open_bytes": sum(f.size for f in open_fns),
+                     "regs_only": bool(open_fns) and all((u["name"], f.name) in regs_only for f in open_fns)})
+    return sort_link_rows(rows, sort)
+
+
+def sort_link_rows(rows: list[dict], sort: str = "points") -> list[dict]:
+    """`next --link`'s order: "points" = linked code per open byte, register-order-only units first among equals,
+    then the units with no open function (data, literal or emission order: their cost is not measured in bytes),
+    most points first; "cost" = fewest blockers, cheapest first (the old order)."""
+    if sort == "cost":
+        return sorted(rows, key=lambda r: (len(r["blockers"]), r["cost"], r["unit"]))
+    return sorted(rows, key=lambda r: (not r["open_bytes"], -(r["code"] / max(1, r["open_bytes"] or r["code"])),
+                                       not r["regs_only"], r["unit"]))
 
 
 def score_units(cfg: Config, units: list[dict]) -> dict[str, UnitScore | None]:
@@ -403,6 +430,11 @@ def _configure_check(p: argparse.ArgumentParser) -> None:
                    help="re-score every source unit; exit 1 if a linked unit is no longer exact, list WIP by code %%")
     p.add_argument("--near", action="store_true",
                    help="with --all: list WIP units at most 3 functions from exact, with what blocks each item")
+    p.add_argument("--includers", metavar="HEADER",
+                   help="re-score every unit that includes HEADER (privately, no lock) and list the functions whose "
+                        "score differs from the baseline's; exit 1 if any got worse")
+    p.add_argument("--baseline", default="HEAD", metavar="REV", help="with --includers: the revision to compare with (default HEAD)")
+    p.add_argument("--jobs", type=int, default=0, help="with --includers: parallel compiles (default: the idle cores)")
 
 
 def _configure_search(p: argparse.ArgumentParser) -> None:

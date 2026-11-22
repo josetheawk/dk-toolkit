@@ -44,6 +44,28 @@ def set_brand(name: str) -> None:
     BRAND = name or "decomp"
 
 
+# Links a published copy adds to the top bar (site build --base): set by site.build. A local build has none.
+LINKS = {"home": "", "hub_depth": 0, "hub_label": "", "footer": "", "alt": False}
+LOCAL_FOOTER = "Local only: this site shows the game's source and is never published."
+
+
+def set_links(home: str = "", hub_depth: int = 0, hub_label: str = "", footer: str = "", alt: bool = False) -> None:
+    """`alt`: this is the classic copy, one folder below the default layout: pages link up to it."""
+    LINKS.update(home=home, hub_depth=hub_depth, hub_label=hub_label, footer=footer, alt=alt)
+
+
+def top_links(here: str) -> str:
+    """"← Home" (an absolute https URL from dk.toml) and "← All projects" (relative: the base's parent)."""
+    out = ""
+    if LINKS["home"]:
+        out += f'<a class="homebtn" href="{E(LINKS["home"])}">&larr; Home</a>'
+    if LINKS["hub_depth"]:
+        up = os.path.relpath(".", os.path.dirname(here) or ".")
+        href = ("" if up == "." else up + "/") + "../" * int(LINKS["hub_depth"])
+        out += f'<a class="homebtn" href="{E(href)}">&larr; {E(LINKS["hub_label"] or "All games")}</a>'
+    return out
+
+
 BRAND_SVG = """<svg viewBox="0 0 40 40" aria-hidden="true"><defs><linearGradient id="bg1" x1="0" y1="0" x2="0" y2="1">
 <stop offset="0" stop-color="#7d5cff"/><stop offset="1" stop-color="#2a168a"/></linearGradient></defs>
 <rect x="2" y="2" width="36" height="36" rx="11" fill="url(#bg1)"/><path d="M8 27 A13 13 0 0 1 32 27" fill="none" stroke="#38f2c4" stroke-width="3.2" stroke-linecap="round"/>
@@ -117,13 +139,13 @@ def page(here: str, title: str, body: str, active: str | None, hero: str = "", f
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{E(title + " · " + BRAND)}</title><meta name="color-scheme" content="dark light">
-<script>(function(){{var t=(location.search.match(/[?&]theme=(dark|light)/)||[])[1]||null;if(!t){{try{{t=localStorage.getItem("dk-theme")}}catch(e){{}}}}if(!t)t=matchMedia("(prefers-color-scheme: light)").matches?"light":"dark";document.documentElement.setAttribute("data-theme",t)}})();</script>
+<script>(function(){{var t=(location.search.match(/[?&]theme=(dark|light)/)||[])[1]||null;if(!t){{try{{t=localStorage.getItem("dk-theme")}}catch(e){{}}}}if(!t)t="dark";document.documentElement.setAttribute("data-theme",t)}})();</script>
 <link rel="stylesheet" href="{rel('assets/site.css', here)}"><link rel="icon" href="{rel('assets/icon.svg', here)}">
 </head><body>
-<header class="topbar"><div class="wrap"><a class="brand" href="{rel('index.html', here)}">{BRAND_SVG}<span class="bt">{E(BRAND)}<small>STATUS BOARD</small></span></a>
+<header class="topbar"><div class="wrap">{top_links(here)}<a class="brand" href="{rel('index.html', here)}">{BRAND_SVG}<span class="bt">{E(BRAND)}<small>STATUS BOARD</small></span></a>
 <nav class="menu">{nav}</nav><button class="themebtn" id="themebtn" title="Light or dark">&#9728;</button></div></header>
 {hero}<main class="wrap">{body}</main>
-<footer class="footer wrap">{foot}Local only: this site shows the game's source and is never published.</footer>
+<footer class="footer wrap">{foot}{E(LINKS["footer"] or LOCAL_FOOTER)}{f' <a href="{rel("../" + here, here)}">New layout</a>' if LINKS["alt"] else ""}</footer>
 <script src="{rel('assets/site.js', here)}"></script></body></html>
 """
 
@@ -385,7 +407,7 @@ def unit_page(d: dict, u, text: str | None, header: tuple[str, str] | None, ment
     if mentions:
         ment = "<h3>What the notes say about it</h3>" + "".join(
             f'<div class="mention"><div class="src">{f"<a href={chr(34)}{rel(m["href"], here)}{chr(34)}>" if m.get("href") else ""}{E(m["doc"])}{"</a>" if m.get("href") else ""}'
-            f'{" &rsaquo; " + E(m["heading"]) if m["heading"] else ""}</div><div class="body">{sitemd.inline(m["text"])}</div></div>' for m in mentions)
+            f'{" &rsaquo; " + E(m["heading"]) if m["heading"] else ""}</div><div class="body">{m.get("html") or sitemd.inline(m["text"])}</div></div>' for m in mentions)
     secs = "".join(f"<tr><td class=mono>{E(s['name'])}</td><td class=num>{int(s.get('size', 0) or 0):,}</td><td class=num>{float(s.get('fuzzy_match_percent', 0) or 0):.1f}%</td>"
                    f"<td>{meter([('x', float(s.get('fuzzy_match_percent', 0) or 0))], 'thin')}</td></tr>" for s in u.sections)
     frows = []

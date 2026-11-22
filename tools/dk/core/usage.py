@@ -7,7 +7,7 @@ else `dk-usage.jsonl` beside the main checkout. One line per run, written after 
 A line: time, cmd, sub (a subcommand), flags (option names used), args (paths shortened, free text
 replaced by its length, never source text), worktree, exit (0 ok, 1 mismatch, 2 usage, 3 build error;
 null on a crash), error (the exception type on a crash), msg (the last error-like output line on a
-failure), secs, and the outcome fields the command noted (`note(...)`: unit, function, score before
+failure), secs, restarted (how often the run restarted itself after a sync changed the toolkit), and the outcome fields the command noted (`note(...)`: unit, function, score before
 and after, refused_by, compiles, best...). The platform adds fields read from the parsed arguments
 (`usage_fields(cfg, args)`) and names its search tools and landing commands for the report
 (`USAGE_SEARCH`, `USAGE_LANDING`).
@@ -180,6 +180,8 @@ def _write(argv: list[str], code: int | None, error: str, message: str, secs: fl
         "exit": code,
         "secs": round(secs, 3),
     }
+    if os.environ.get("DK_RESTARTED"):          # the command restarted itself after a sync changed the toolkit
+        row["restarted"] = int(os.environ["DK_RESTARTED"]) if os.environ["DK_RESTARTED"].isdigit() else 1
     if error:
         row["error"] = error
     if message:

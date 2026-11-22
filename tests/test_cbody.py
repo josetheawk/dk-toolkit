@@ -67,6 +67,10 @@ class FunctionTest(unittest.TestCase):
     def test_definitions_in_classes_and_at_top_level(self):
         self.assertEqual([f.name for f in functions(SRC)], ["Abs", "Car", "Get", "Car::Update", "operator|"])
 
+    def test_assignment_operator_is_a_definition_and_an_initializer_is_not(self):
+        src = "int x = f(a);\nS& S::operator=(const S& o) {\n    return *this;\n}\nint g() { return 1; }\n"
+        self.assertEqual([f.name for f in functions(src)], ["S::operator=", "g"])
+
     def test_function_at_a_line(self):
         lines = SRC.splitlines()
         inside = next(i for i, ln in enumerate(lines) if "goto out" in ln)

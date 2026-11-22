@@ -37,12 +37,21 @@ DEFAULTS: dict[str, Any] = {
     "faithfulness": "",
     "library": {},
     "tours": {},
+    "theme": {},                    # the default layout's look: art, accent, tint_a, tint_b, vars, light_vars, systems.<name>.icon/color
     # wording (the toolkit stays game-neutral; a project names itself here)
     "name": "",                     # brand in the top bar and page titles (default: [project] name)
     "headline": "Rebuilt byte for byte",
     "categories_hint": '"game" is the game\'s own code; "sdk" is the system libraries it links against.',
     "shot_unit": "",                # dk site shots: the unit page to capture (its slug, e.g. game__gfx__Renderer)
     "shot_tour": "",                # dk site shots: the tour page to capture
+    # dk site publish: a copy for a server on the owner's network (every link relative, so any sub-path works)
+    "publish": "",                  # rsync target, host:/path/ or a local folder; empty: publish refuses
+    "publish_base": "",             # the copy's path on the server (default: "/" + the target's last folder + "/")
+    "publish_allow": [],            # host patterns a remote target must match (fnmatch); none: remote refused
+    "publish_out": "build/dk/site-publish",
+    "publish_note": "Home network only: this copy shows the game's source.",
+    "home_url": "",                 # published copy: the top bar's "Home" button (an absolute https URL)
+    "hub_label": "All games",       # published copy: the top bar's link to the base's parent (the hub)
 }
 
 

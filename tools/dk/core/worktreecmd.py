@@ -30,6 +30,7 @@ from .. import platforms
 from . import landing
 from .command import MISMATCH, OK, USAGE, Command, hint
 from .config import Config
+from . import isolated
 from .isolated import main_worktree, tool_args
 
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -53,10 +54,58 @@ def changes(tree: Path) -> list[str]:
     return [l[3:] for l in _git(tree, "status", "--porcelain", "--untracked-files=all").stdout.splitlines() if l]
 
 
+SCRATCH = Path("build") / "scratch"      # each worktree's own scratch dir (never committed: build/ is ignored)
+
+
+def scratch_dir(tree: Path) -> Path:
+    """The worktree's own scratch dir, made if missing: drafts, variant files and logs go here, so agents
+    sharing one session scratchpad never overwrite each other's files."""
+    d = tree / SCRATCH
+    d.mkdir(parents=True, exist_ok=True)
+    link_notes(tree)
+    return d
+
+
+NOTES = Path("build") / "dk" / "notes"   # agents' notes live in the main checkout (they outlive worktrees)
+
+
+def link_notes(tree: Path) -> str:
+    """Make a worktree's `build/dk/notes` the main checkout's notes folder (a link), so a note written or
+    read with the worktree's own path is the shared one. Notes already written into the worktree move to
+    the main folder first (never over a file there). Returns what was done ("" in the main checkout or
+    when the link is already right)."""
+    try:
+        main = main_worktree(tree)
+    except Exception:
+        return ""
+    if main.resolve() == tree.resolve():
+        return ""
+    shared, here = main / NOTES, tree / NOTES
+    shared.mkdir(parents=True, exist_ok=True)
+    if here.is_symlink():
+        if here.resolve() == shared.resolve():
+            return ""
+        here.unlink()
+    elif here.is_dir():
+        kept = []
+        for f in sorted(here.iterdir()):
+            if (shared / f.name).exists():
+                kept.append(f.name)
+            else:
+                f.rename(shared / f.name)
+        if kept:                                       # the same note in both places: a person decides
+            return f"notes: {here} keeps {', '.join(kept)} (also in {shared}); not linked"
+        here.rmdir()
+    here.parent.mkdir(parents=True, exist_ok=True)
+    here.symlink_to(shared, target_is_directory=True)
+    return f"notes: {here} -> {shared}"
+
+
 def provision(cfg: Config, tree: Path) -> list[str]:
-    """Put the original binary and the shared tool links into a fresh worktree. Returns notes."""
+    """Put the original binary, the shared tool links and a scratch dir into a fresh worktree. Returns notes."""
     main = main_worktree(cfg.root)
     notes = []
+    scratch_dir(tree)
     rel = cfg.rel(cfg.original)
     source = next((p for p in (main / rel, cfg.original) if p.is_file()), None)
     if source is None:
@@ -100,7 +149,8 @@ def _add(cfg: Config, args: argparse.Namespace) -> int:
         return USAGE
     start = args.rev or shared
     cmd = ["worktree", "add", str(tree), branch] if exists else ["worktree", "add", "-b", branch, str(tree), start]
-    proc = _git(cfg.root, *cmd)
+    with isolated.worktree_lock(cfg.root):        # never while a clean-tree check makes or drops its own
+        proc = _git(cfg.root, *cmd)
     if proc.returncode != 0:
         print(f"error: git {' '.join(cmd)}: {proc.stderr.strip()}")
         return USAGE
@@ -119,6 +169,7 @@ def _add(cfg: Config, args: argparse.Namespace) -> int:
                 print(f"error: `{label}` failed in {tree} (exit {run.returncode}):")
                 print("\n".join((run.stdout + run.stderr).strip().splitlines()[-15:]))
                 return run.returncode if run.returncode in (MISMATCH, 3) else USAGE
+    print(f"scratch: {tree / SCRATCH}/ (this worktree's own: put drafts, variants and logs there)")
     print(f"next: cd {tree} && ./dk status")
     return OK
 
@@ -181,6 +232,7 @@ def _sync(cfg: Config, args: argparse.Namespace) -> int:
         print("error: not inside a dk worktree (make one with ./dk worktree add <name>, then run this there)")
         return USAGE
     keep = tuple(os.path.normpath(p) for p in args.keep_mine)     # paths from the worktree's root
+    scratch_dir(cfg.root)                                         # worktrees made before the scratch dir existed
     before = _git(cfg.root, "rev-parse", "HEAD").stdout.strip()
     ok, detail = landing.sync(cfg.root, keep)
     print(detail if ok else f"REFUSED: {detail}")

@@ -89,7 +89,7 @@ h3 { font-size: 1.08rem; font-weight: 700; margin: 1.3em 0 .4em; }
 .panel-title h2 { margin: 0; }
 .panel-title .hint { color: var(--muted); font-size: .85rem; }
 .grid { display: grid; gap: 16px; }
-.g2 { grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }
+.g2 { grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); }
 .g3 { grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
 .g4 { grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); }
 .grid > .panel { margin: 0; }
@@ -291,3 +291,20 @@ pre.src .ln[data-st="frozen"]::before { border-right: 3px solid var(--sky); opac
 }
 .tablewrap.fns { max-height: 560px; overflow-y: auto; }
 .tablewrap.fns thead th { position: sticky; top: 0; background: var(--panel-a); z-index: 1; }
+
+/* ---- published copy: "← Home" and "← All projects" (site build --base) ---- */
+.homebtn { flex: none; display: inline-flex; align-items: center; min-height: 36px; padding: 0 12px; border-radius: 10px;
+  border: 1px solid var(--panel-edge); background: var(--panel-b); color: var(--ink); font: 600 .82rem var(--tx);
+  white-space: nowrap; box-shadow: 0 3px 0 rgba(0,0,0,.45); transition: transform 140ms, box-shadow 140ms; }
+.homebtn:hover { text-decoration: none; }
+@media (hover: hover) and (pointer: fine) { .homebtn:hover { transform: translateY(-1px); box-shadow: 0 4px 0 rgba(0,0,0,.45); } }
+.homebtn:active { transform: translateY(3px); box-shadow: inset 0 2px 0 rgba(0,0,0,.45); }
+.homebtn:focus-visible { outline: 3px solid var(--amber); outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) { .homebtn { transition: none; } }
+@media (forced-colors: active) { .homebtn { border: 1px solid CanvasText; } }
+
+/* phone overflow: a grid or flow item may shrink below its widest word or code line (the per-unit page and the tours spilled sideways) */
+.grid > *, .doclayout > *, .panel { min-width: 0; }
+.panel, .prose, .mention { overflow-wrap: break-word; }
+.prose pre.block, pre.block { max-width: 100%; }
+.hero .wrap, .hero h1 { overflow-wrap: break-word; }

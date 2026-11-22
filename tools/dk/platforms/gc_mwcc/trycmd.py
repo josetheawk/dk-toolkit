@@ -26,7 +26,7 @@ from ...core.command import BUILD_ERROR, MISMATCH, OK, USAGE, Command, hint
 from ...core.config import Config
 from .closecmd import plain_name
 from .jobs import resolve
-from .matching import MatchError, resolve_unit, score
+from .matching import MatchError, compile_errors, resolve_unit, score
 from .reorder import compile_variant
 
 SEPARATOR = "// ---"
@@ -159,6 +159,14 @@ def definition(src: str, symbol: str) -> tuple[int, int] | None:
         return None
     f = hits[0]
     return f.head_start, f.close + 1
+
+
+def attempt_key(text: str, symbol: str) -> str:
+    """The attempt memo's key for a unit source: its definition of the function (core/attempts.py), so the
+    same definition is the same attempt whether `try`, its atoms or `close` wrote it."""
+    from ...core import attempts
+    span = definition(text, symbol)
+    return attempts.key(text[span[0]:span[1]] if span else text)
 
 
 def spliced(src: str, span: tuple[int, int], chunk: str) -> str:
@@ -308,6 +316,14 @@ def run(cfg: Config, args: argparse.Namespace) -> int:
         return USAGE
     if note:
         print(note)
+    from ...core import attempts
+    memo = attempts.load(cfg.root, args.function)
+    if getattr(args, "tried", False):
+        for line in attempts.summary(memo, top=40) or [f"attempt memo: nothing recorded for {args.function} yet"]:
+            print(line)
+        return OK
+    for line in attempts.summary(memo):
+        print(line)
     variants = split_variants(Path(args.variants).read_text()) if args.variants else []
     if args.replace or args.atoms or args.grid or args.oracle:
         from .tryatoms import run_atoms
@@ -324,7 +340,7 @@ def run(cfg: Config, args: argparse.Namespace) -> int:
         obj, err = compile_variant(cfg, unit, texts[k], work / f"v{k}")
         try:
             if obj is None:
-                return None, (err.strip().splitlines() or ["compile error"])[-3:]
+                return None, compile_errors(err)
             if k == args.show:
                 shown.extend(diff_rows(cfg, unit, obj, args.function))
             return score(cfg, unit["name"], cfg.root / unit["target_path"], obj), []
@@ -342,17 +358,23 @@ def run(cfg: Config, args: argparse.Namespace) -> int:
     before = {f.name: f.percent for f in base.functions}
     print(f"{args.function}: now {before.get(args.function, 0.0):.2f}%" + ("" if span[0] != span[1] else " (not written)"))
     best = None
+    earlier, rows = attempts.seen(memo), []
     for k, (s, err) in enumerate(results[1:], 1):
         first = label(src[span[0]:span[1]], variants[k - 1]) if span[0] != span[1] else f"variant {k}"
+        key = attempt_key(texts[k], args.function)
+        again = f"   [{attempts.tried(earlier[key])}]" if key in earlier else ""
         if s is None:
-            print(f"  variant {k}: does not compile: {' / '.join(x.strip() for x in err)[:160]}")
+            print(f"  variant {k}: does not compile: {' / '.join(x.strip() for x in err)[:300]}{again}")
+            rows.append({"key": key, "percent": None, "what": first})
             continue
         got = {f.name: f.percent for f in s.functions}
         pct = got.get(args.function, 0.0)
         worse = [n for n, p in before.items() if n != args.function and got.get(n, -1.0) < p]
-        print(f"  variant {k}: {pct:6.2f}%" + (f"  (worse: {', '.join(worse[:4])})" if worse else "") + f"   {first}")
+        print(f"  variant {k}: {pct:6.2f}%" + (f"  (worse: {', '.join(worse[:4])})" if worse else "") + f"   {first}{again}")
+        rows.append({"key": key, "percent": pct, "what": first})
         if not worse and (best is None or pct > best[1]):
             best = (k, pct)
+    attempts.record(cfg.root, args.function, "try", rows, before.get(args.function))
     from ...core.usage import note
     note(unit=unit["name"], function=args.function, variants=len(variants),
          score_before=round(before.get(args.function, 0.0), 2), score_after=round(best[1], 2) if best else None,
@@ -379,6 +401,8 @@ def _configure(p: argparse.ArgumentParser) -> None:
     p.add_argument("variants", nargs="?", help=f"a file of alternative definitions, separated by lines `{SEPARATOR}` "
                                                "(optional with --replace / --atoms)")
     p.add_argument("--apply", action="store_true", help="write the best variant when it is exact and nothing got worse")
+    p.add_argument("--tried", action="store_true", help="print the attempt memo for this function (what try and close "
+                   "already compiled in any worktree, best first; build/dk/attempts/ in the main checkout) and stop")
     p.add_argument("--show", type=int, default=-1, metavar="K", help="also print variant K's instruction diff (1 = the "
                    "first; with atoms: the K-th in the ranking, one more compile)")
     p.add_argument("--show-rows", type=int, default=80, metavar="N", help="rows --show prints at most (default 80; 0 = all)")

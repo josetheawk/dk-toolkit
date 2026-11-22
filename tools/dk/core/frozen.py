@@ -162,10 +162,20 @@ def changed_frozen(before: dict[str, bytes | None], after: dict[str, bytes | Non
     return sorted(fn for fn in set(old) | set(new) if fn != "<unparsed>" and sorted(old.get(fn, [])) != sorted(new.get(fn, [])))
 
 
+def guard_on(cfg) -> bool:
+    """False when dk.toml [platform.frozen] guard = false: the sets still keep training data and the
+    unattended queues clean, but people and agents may decompile the functions and commit them."""
+    return ((getattr(cfg, "platform_options", None) or {}).get("frozen") or {}).get("guard", True) is not False
+
+
 def guard(cfg, overlay: dict[str, bytes | None], show) -> list[str]:
     """Refusal lines for an overlay that edits a frozen function (empty: fine). `show(rel)` returns the
     file at HEAD (bytes or None). The platform supplies the frozen union and how each is written."""
     from .. import platforms
+    # dk.toml [platform.frozen] guard = false: the sets still mark queues and keep training data clean
+    # (evaluations start from their own before-snapshots), but commits may edit the functions.
+    if not guard_on(cfg):
+        return []
     try:
         mod = platforms.load(cfg.platform)
     except Exception:

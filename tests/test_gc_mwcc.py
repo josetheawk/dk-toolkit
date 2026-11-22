@@ -127,3 +127,30 @@ class GoldenTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CompileErrorsTest(unittest.TestCase):
+    OUTPUT = ("### mwcceppc.exe Compiler:\n#    File: build\\dk\\try\\v1\\Wing.cpp\n# -----------------------------------\n"
+              "#       3: return y + undeclared_thing;\n#   Error:            ^^^^^^^^^^^^^^^^\n"
+              "#   undefined identifier 'undeclared_thing'\n#   Too many errors printed, aborting program\n\n"
+              "User break, cancelled...")
+
+    def test_the_compilers_message_not_the_note_that_it_stopped(self):
+        from tools.dk.platforms.gc_mwcc.matching import compile_errors
+        self.assertEqual(compile_errors(self.OUTPUT),
+                         ["line 3: undefined identifier 'undeclared_thing'  (return y + undeclared_thing;)"])
+
+    def test_an_error_in_a_header_names_the_header_and_two_errors_are_two_lines(self):
+        from tools.dk.platforms.gc_mwcc.matching import compile_errors
+        text = ("### mwcceppc.exe Compiler:\n#    File: include\\air\\Wing.h\n# ---------\n#      12: int flap(Span s);\n"
+                "#   Error:          ^^^^\n#   illegal use of incomplete struct/union/class 'Span'\n#   (second line of it)\n"
+                "### mwcceppc.exe Compiler:\n#    File: src\\air\\Wing.cpp\n# ---------\n#      40: x = ;\n#   Error:     ^\n"
+                "#   expression syntax error\n")
+        self.assertEqual(compile_errors(text), [
+            "Wing.h line 12: illegal use of incomplete struct/union/class 'Span' (second line of it)  (int flap(Span s);)",
+            "line 40: expression syntax error  (x = ;)"])
+
+    def test_output_without_an_error_block_falls_back_to_its_last_lines(self):
+        from tools.dk.platforms.gc_mwcc.matching import compile_errors
+        self.assertEqual(compile_errors("wibo: cannot open file\n\n"), ["wibo: cannot open file"])
+        self.assertEqual(compile_errors(""), ["compile error"])

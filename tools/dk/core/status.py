@@ -48,6 +48,9 @@ def run(cfg: Config, args: argparse.Namespace) -> int:
             next_cmd = fix
     for line in summary_lines(cfg, categories=True):
         print("  " + line)
+    extra = platforms.hook(cfg.platform, "status_lines")
+    for line in (extra(cfg) if extra else []):
+        print("  " + line)
     dirty = _git_dirty(cfg)
     if dirty:
         print(f"  git: {dirty} uncommitted change(s)")

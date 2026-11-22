@@ -171,6 +171,18 @@ def _value(raw: bytes) -> str:
     return text
 
 
+def literal_advice(rows: list[str]) -> list[str]:
+    """What to try when a literal sits at another offset (a row marked `!=`): the order is the order in
+    which the compiler first compiles a use, and a helper's kind decides when that is."""
+    if not any(r.lstrip().startswith("!=") for r in rows):
+        return []
+    return ["advice: a literal is created when the compiler first compiles code that uses it. A plain `static` helper "
+            "(or any function kept as its own code) is compiled where it is defined, so its literals come before those "
+            "of a caller written below it; a `static inline` helper that is inlined creates them at its first caller's "
+            "use instead. For the first `!=` row: check which function first uses that literal in the target, then "
+            "whether ours reaches it through a helper of the other kind, or defines that helper in another place."]
+
+
 def literal_rows(target, base, section: str) -> list[str]:
     """The unit's objects in one section side by side, by offset: what each holds and the first
     function using it. Compilers place literals in order of first use, so this is the order to
@@ -198,6 +210,30 @@ def literal_rows(target, base, section: str) -> list[str]:
     return rows
 
 
+def names_unit(unit: dict, query: str) -> bool:
+    """`query` is the unit itself (its name or source path), not a function inside it."""
+    q = query.removeprefix("src/")
+    src = unit.get("metadata", {}).get("source_path", "").removeprefix("src/")
+    return q in (unit["name"], unit["name"].split("/", 1)[-1], src) or bool(src) and src.rsplit(".", 1)[0] == q
+
+
+def pick_function(names: list[str], query: str | None) -> "str | None | list[str]":
+    """The one function `query` means: the symbol of exactly that name; else the only one whose written
+    name (the part before the mangled suffix) is `query`; else the only one that starts with it. None when
+    there is no query; a list (the candidates, maybe empty) when it does not name one function."""
+    if not query:
+        return None
+    if query in names:
+        return query                                   # an exact symbol always wins
+    for found in ([n for n in names if n.split("__")[0] == query and "__" in n[1:]],
+                  [n for n in names if n.startswith(query)]):
+        if len(found) == 1:
+            return found[0]
+        if found:
+            return found
+    return []
+
+
 def run(cfg: Config, args: argparse.Namespace) -> int:
     try:
         unit = resolve_unit(cfg, args.target)
@@ -217,21 +253,30 @@ def run(cfg: Config, args: argparse.Namespace) -> int:
     if args.literals:
         from .elf import Elf
         target, base = Elf.parse((cfg.root / unit["target_path"]).read_bytes()), Elf.parse((cfg.root / unit["base_path"]).read_bytes())
-        for section in args.literals.split(","):
-            for row in literal_rows(target, base, section):
-                print(row)
+        rows = [row for section in args.literals.split(",") for row in literal_rows(target, base, section)]
+        for row in rows + literal_advice(rows):
+            print(row)
         hint(f"check {args.target}")
         return OK
     left, right = doc["left"], doc.get("right", {})
     rsyms = right.get("symbols", [])
     shown = 0
+    differs = False                      # something shown is below 100% (an exact function asked for is not)
+    wanted = pick_function([s["name"] for s in left.get("symbols", []) if "instructions" in s],
+                           args.function or (None if names_unit(unit, args.target) else args.target))
+    if isinstance(wanted, list):
+        print(f"error: {args.function or args.target} names {len(wanted)} functions of {unit['name']}: "
+              f"{', '.join(wanted[:6])}" if wanted else f"error: no function {args.function or args.target} in {unit['name']}")
+        return USAGE
+    from . import symptomrows
+    playbook = symptomrows.load_rows(cfg.root / cfg.docs.playbook, cfg.root) if getattr(cfg, "docs", None) else []
     for sym in left.get("symbols", []):
         if "instructions" not in sym:
             continue
         pct = float(sym.get("match_percent", 0.0))
-        if args.function and sym["name"] != args.function:
+        if wanted and sym["name"] != wanted:
             continue
-        if pct == 100.0 and not args.function:
+        if pct == 100.0 and not wanted:
             continue
         # Pair by name; objdiff's target_symbol is a 1-based symbol-table index (0 = null symbol).
         other = next((r for r in rsyms if r["name"] == sym["name"] and "instructions" in r), None)
@@ -244,25 +289,31 @@ def run(cfg: Config, args: argparse.Namespace) -> int:
             print(row)
         for row in stack_rows(sym, other):
             print(row)
+        differs = differs or pct < 100.0 or other is None
+        if other is not None and pct < 100.0:
+            for row in symptomrows.hints(playbook, sym.get("instructions", []), other.get("instructions", [])):
+                print(row)
         shown += 1
     rsecs = {s["name"]: s for s in right.get("sections", [])}
     for sec in left.get("sections", []):
-        if sec.get("kind") in ("SECTION_DATA", "SECTION_BSS") and float(sec.get("match_percent", 0.0)) < 100.0 and not args.function:
+        if sec.get("kind") in ("SECTION_DATA", "SECTION_BSS") and float(sec.get("match_percent", 0.0)) < 100.0 and not wanted:
             print(f"{sec['name']}  {float(sec.get('match_percent', 0.0)):.2f}% (raw objdiff, before dk's weak-copy allowances)")
             for row in data_rows(sec, rsecs.get(sec["name"], {})):
                 print(row)
             shown += 1
+            differs = True
     if not shown:
         print("no differences")
         hint(f"check {args.target}")
         return OK
     hint(f"check {args.target}")
-    return MISMATCH
+    return MISMATCH if differs else OK
 
 
 def _configure(p: argparse.ArgumentParser) -> None:
     p.add_argument("target", help="unit (source path or name) or a function inside one")
-    p.add_argument("--function", help="show only this function (even if exact)")
+    p.add_argument("--function", help="show only this function (even if exact): its exact symbol, else the one "
+                                      "function with that written name or prefix")
     p.add_argument("--context", type=int, default=2, help="matching lines shown around each difference (default 2)")
     p.add_argument("--literals", nargs="?", const=".sdata2,.rodata", metavar="SECTIONS",
                    help="list the unit's objects in these sections (default .sdata2,.rodata) side by side with "

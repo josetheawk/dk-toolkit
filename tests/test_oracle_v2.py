@@ -230,3 +230,38 @@ class DegreeLeverTest(unittest.TestCase):
         self.assertEqual(degree_lines({"K": 29, "deferred": [], "levers": []}), [])
         self.assertEqual(degree_lines({"K": 29, "deferred": [{"index": 1, "kind": "temp", "scan": 2}], "levers": []})[-1],
                          "    no one- or two-value degree lever")
+
+
+class SpillPathTest(unittest.TestCase):
+    """T75 A3: `regs --reach` says when simplify got stuck (those picks follow spill cost, not degree)."""
+
+    @staticmethod
+    def record(adj, order, names=()):
+        return {"graph": {"gpr": {"nreal": 0, "adj": {str(a): b for a, b in adj.items()}, "order": order}},
+                "vregs": [{"index": i, "kind": "local", "name": n} for i, n in names]}
+
+    def test_a_clique_at_the_limit_is_picked_on_the_spill_path(self):
+        from tools.dk.platforms.gc_mwcc.oracle import spill_picks
+        clique = self.record({0: [1, 2], 1: [0, 2], 2: [0, 1]}, [2, 0, 1])     # pushed 1, then 0 and 2 by degree
+        self.assertEqual(spill_picks(clique, "gpr", k=2), [1])
+        chain = self.record({0: [1], 1: [0, 2], 2: [1]}, [2, 1, 0])
+        self.assertEqual(spill_picks(chain, "gpr", k=2), [])
+        self.assertEqual(spill_picks(chain, "gpr"), [])                        # K = 29: never stuck
+
+    def test_unknown_when_the_graph_is_missing_or_the_order_does_not_replay(self):
+        from tools.dk.platforms.gc_mwcc.oracle import spill_picks
+        self.assertIsNone(spill_picks({}, "gpr"))
+        self.assertIsNone(spill_picks(self.record({0: [1], 1: [0, 2], 2: [1]}, [0, 1, 2]), "gpr", k=2))
+
+    def test_the_warning_names_the_values(self):
+        from tools.dk.platforms.gc_mwcc import oracle, regs
+        n = 31                                                                  # a 31-clique: every degree is 30 >= 29
+        adj = {i: [j for j in range(n) if j != i] for i in range(n)}
+        pushes = [5, 9] + [i for i in range(n) if i not in (5, 9)]              # two spill picks, then the rest by degree
+        rec = self.record(adj, list(reversed(pushes)), [(5, "count"), (9, "best")])
+        self.assertEqual(oracle.spill_picks(rec, "gpr"), [5, 9])
+        lines = regs.spill_lines(rec)
+        self.assertEqual(len(lines), 1)
+        self.assertIn("gpr: spill path: this verdict is unreliable (2 value(s)", lines[0])
+        self.assertIn("#5 local count, #9 local best", lines[0])
+        self.assertEqual(regs.spill_lines(self.record({0: [1], 1: [0]}, [1, 0])), [])

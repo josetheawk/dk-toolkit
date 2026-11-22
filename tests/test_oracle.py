@@ -51,6 +51,23 @@ class OracleTest(unittest.TestCase):
             self.assertEqual(oracle.runner(Cfg()), ["true"])
         self.assertIn("DK_ORACLE", oracle.UNAVAILABLE)
 
+    def test_runner_from_config_is_relative_to_the_projects_parent(self):
+        with tempfile.TemporaryDirectory() as d:
+            top = Path(d)
+            (top / "tools").mkdir()
+            (top / "tools" / "run.py").write_text("")
+            (top / "proj").mkdir()
+
+            class Cfg:
+                root = top / "proj"
+                platform_options = {"oracle": "python3 tools/run.py"}
+            with mock.patch.dict(os.environ, {"DK_ORACLE": ""}):
+                self.assertEqual(oracle.runner(Cfg()), ["python3", str(top / "tools" / "run.py")])
+                Cfg.platform_options = {"oracle": "python3 tools/missing.py"}
+                self.assertIsNone(oracle.runner(Cfg()))
+            with mock.patch.dict(os.environ, {"DK_ORACLE": "true"}):     # the variable still overrides
+                self.assertEqual(oracle.runner(Cfg()), ["true"])
+
     def test_wrap_runs_the_compile_under_the_runner(self):
         argv = oracle.wrap(["run"], Path("/t/v.json"), "fn_1__Fv")(["cc", "-c", "a.cpp"])
         self.assertEqual(argv, ["run", "/t/v.json", "--funcs", "fn_1", "--", "cc", "-c", "a.cpp"])
