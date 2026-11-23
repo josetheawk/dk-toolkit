@@ -102,9 +102,21 @@ HINTS = (
     "Try writing the arithmetic and comparisons in a different but equivalent form (operand order, a != 0 vs !a, combined conditions).",
 )
 
-FORMAT = ("Reply with exactly one fenced ```cpp code block that holds the complete definition of `{name}`, "
+FORMAT = ("Reply with exactly one fenced ```cpp code block that holds the complete definition of `{name}`{note}, "
           "and nothing else: only code, no comments, no reasoning.")
 PREFILL = "```cpp\n"
+
+
+def signature_note(name: str) -> str:
+    """The mangled name, plus its C++ head when the demangler reads it (a model does not demangle
+    `__10ISceneNodeCFv` reliably, and a missing `const` or parameter gives another symbol)."""
+    from .demangle import demangle
+    fn = demangle(name) if "__" in name.lstrip("_") else None
+    if fn is None or not fn.quals:
+        return ""
+    params = ", ".join(t.text for t in fn.params)
+    return (f" (C++: `{'::'.join(fn.quals)}::{fn.name}({params}){' const' if fn.const else ''}`;"
+            " keep exactly these parameter types and qualifiers)")
 # A chat template that adds the empty thinking block only to a new assistant turn (Qwen3's) leaves
 # it out of a prefilled one, and the model answers "</think>" first: then the prefill carries it.
 NO_THINK = "<think>\n\n</think>\n\n"
@@ -657,7 +669,7 @@ def build_messages(ctx: Context, best_code: str, best_pct: float, best_rows: lis
     if hint_text:
         parts.append(hint_text)
     parts.append(("Rewrite the definition so it compiles to the target exactly. " if best_code else
-                  "Write the definition so it compiles to the target exactly. ") + FORMAT.format(name=ctx.name)
+                  "Write the definition so it compiles to the target exactly. ") + FORMAT.format(name=ctx.name, note=signature_note(ctx.name))
                  + (" " + RICH_FORMAT if ctx.rich else ""))
     return [{"role": "system", "content": RULES}, {"role": "user", "content": "\n\n".join(parts)}]
 
@@ -1024,6 +1036,12 @@ class Scorer:
             fixed = visibility_fix(text, span[0], name)
             if fixed is not None:
                 return fixed
+        from .llmrepair import data_extern
+        asm_dir = self.cfg.root / self.cfg.platform_options.get("asm", "")
+        for name in undefined_names(error):
+            decl = data_extern(asm_dir, name) if asm_dir.is_dir() else None
+            if decl is not None and decl not in text:
+                return text[:span[0]] + decl + "\n" + text[span[0]:], f"declared {name} from the target asm"
         return None
 
 

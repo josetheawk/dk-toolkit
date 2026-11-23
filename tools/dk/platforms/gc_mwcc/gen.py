@@ -305,8 +305,10 @@ def is_auto(name: str) -> bool:
 
 
 def _imm(text: str) -> int:
-    v = int(text, 0)
-    return v
+    try:
+        return int(text, 0)
+    except ValueError:  # a quoted symbol operand such as "@888"@ha (unstripped compiler-named data)
+        raise Unsupported(f"symbol operand {text}") from None
 
 
 def _s32(v: int) -> int:
@@ -4081,7 +4083,7 @@ def param_names(lifted: Lifted) -> dict[str, str]:
 def render_tu(lifted: Lifted, member: bool, this_type: str, fn_name: str, chosen: list[Variant],
               global_sizes: dict[str, int], display: bool = False, standalone: bool = False,
               chain: list[str] | None = None, dtor=None, ctor_model=None, cxx_free: bool = False,
-              static_in: str | None = None) -> tuple[str, list[str]]:
+              static_in: str | None = None, const_member: bool = False) -> tuple[str, list[str]]:
     """One compilable TU holding every variant as v0..vN (or, for display, the first variant
     under the function's own name; `standalone`: under its own name, with this's struct, for
     dk gen --write). `chain` = [this_type, ..., C]: the function is a member of C, a class
@@ -4117,7 +4119,8 @@ def render_tu(lifted: Lifted, member: bool, this_type: str, fn_name: str, chosen
     this_members = None
     ctor = fn_name == "__ct" and member and (display or standalone) or ctor_model is not None
     owner = chain[-1] if chain else this_type
-    own_decls = [f"{owner.split('::')[-1]}({sig});" if ctor else f"{t} {n}({sig});" for t, n in zip(ret_types, fn_names)]
+    cq = " const" if const_member and member else ""     # the target's mangled name says const (`C` before `F`)
+    own_decls = [f"{owner.split('::')[-1]}({sig});" if ctor else f"{t} {n}({sig}){cq};" for t, n in zip(ret_types, fn_names)]
     if chain and not this_in_model:
         raise Unsupported("an inherited class that is not in the class model")
     if ctor_model is not None:
@@ -4224,7 +4227,7 @@ def render_tu(lifted: Lifted, member: bool, this_type: str, fn_name: str, chosen
             out += [f"struct {this_type} {{"] + r.struct_body(this, decls) + ["};"]
     for v, t, n in zip(chosen, ret_types, fn_names):
         stores = [lifted.stores[i] for i in v.order]
-        head = f"{t} {chain[-1] if chain else this_type}::{n}({sig})" if member else \
+        head = f"{t} {chain[-1] if chain else this_type}::{n}({sig}){cq}" if member else \
             f"{t} {static_in}::{n}({sig})" if static_in else \
             f"{t} {n}({sig})" if cxx_free else f'extern "C" {t} {n}({sig})'      # (cxx_free: a mangled free function)
         if ctor:                                        # C::C(...): CodeWarrior's constructors return this

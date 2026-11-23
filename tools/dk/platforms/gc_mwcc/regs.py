@@ -1554,7 +1554,12 @@ def _configure(p: argparse.ArgumentParser) -> None:
                         "block's scalar and pointer locals declared in other orders (lists split, initializers kept in "
                         "place as assignments; the solver's rule names first), each compiled with the oracle, climbing "
                         "`--rounds` rounds from the best; an exact one passes close's final check (regwrite.py)")
+    p.add_argument("--shape", action="store_true",
+                   help="with --write: also the shape moves for cross-tier and temp/temp rules (the oracle's diagnosis "
+                        "rows and tiermoves.py: a helper written out or folded back into a call, a result local returned "
+                        "at once, an address named once, a local written out at its uses)")
     p.add_argument("--rounds", type=int, default=2, help="with --write: climbing rounds (default 2)")
+    p.add_argument("--verbose", action="store_true", help="with --write: each round's best candidates with their labels")
     p.add_argument("--out", help="with --write: when nothing is exact, write the best source here (a start for `close --source`)")
     p.add_argument("--apply", action="store_true", help="with --try / --write: write the copy into the unit's source if exact")
     p.add_argument("--limit", type=int, default=40, help="with --try: most variants to compile per climbing step (default 40, at most 3 steps); with --write: per state "

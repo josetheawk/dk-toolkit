@@ -22,13 +22,27 @@ from .declorder import r_decl_order
 from .matching import MatchError, resolve_unit
 
 
-def candidates(closer: Closer, e, prefer: frozenset, seen: set[str], limit: int) -> list[tuple[str, str]]:
-    """(label, source) of the declaration rewrites of e's function not compiled yet, rule names first."""
+def candidates(closer: Closer, e, prefer: frozenset, seen: set[str], limit: int, shape: bool = False) -> list[tuple[str, str]]:
+    """(label, source) of the declaration rewrites of e's function not compiled yet, rule names first; with
+    `shape`, first the moves the oracle's diagnosis points at (regdirect, incl. tiermoves at the rules' lines),
+    then every tier move in the function."""
     site = closer.site(e)
     if site is None:
         return []
-    site.focus, site.prefer = None, frozenset(prefer)
     out: list[tuple[str, str]] = []
+    if shape:
+        found = closer.proposals(e, set(seen)) if closer.diag is not None else []
+        from . import tiermoves
+        site2 = closer.site(e)
+        found += tiermoves.candidates(site2, None)
+        for _kind, label, new in found:
+            if new not in seen:
+                seen.add(new)
+                out.append((label, new))
+        out = out[:limit // 2]
+        if not getattr(e, "labels", None):
+            return out                  # the start's declaration orders are plain `--write`'s: shape first
+    site.focus, site.prefer = None, frozenset(prefer)
     for label, edits in r_decl_order(site):
         try:
             new = cbody.apply_edits(e.text, edits)
@@ -37,7 +51,8 @@ def candidates(closer: Closer, e, prefer: frozenset, seen: set[str], limit: int)
         if new not in seen:
             seen.add(new)
             out.append((label, new))
-    out.sort(key=lambda lt: not any(n in prefer for n in lt[0].split(": ", 1)[-1].split(", ")[:3]))
+    if not shape:
+        out.sort(key=lambda lt: not any(n in prefer for n in lt[0].split(": ", 1)[-1].split(", ")[:3]))
     return out[:limit]
 
 
@@ -61,12 +76,17 @@ def rule_names(closer: Closer) -> frozenset:
 
 
 def write(cfg, unit: dict, symbol: str, text: str, jobs: int = 2, rounds: int = 2, limit: int = 160,
-          width: int = 2, say=print) -> tuple[int, dict]:
-    """(exit code, result) for one function; result["text"] is the judged exact source when found."""
-    closer = Closer(cfg, unit, symbol, Options(moves="oracle", jobs=jobs), log=lambda s: None)
+          width: int = 2, say=print, shape: bool = False, verbose: int = 0) -> tuple[int, dict]:
+    """(exit code, result) for one function; result["text"] is the judged exact source when found. `shape`
+    adds the shape moves for cross-tier and temp/temp rules (regdirect's rows, tiermoves.py)."""
+    closer = Closer(cfg, unit, symbol, Options(moves="directed" if shape else "oracle", jobs=jobs, per_state=limit),
+                    log=lambda s: None)
     out: dict = {"unit": unit["name"], "function": symbol, "compiles": 0}
     try:
         start = closer.evaluate(text, 0)
+        if start is None and closer.temps:
+            closer.temps = False        # a runner without temp origins for this compiler: plain v2 records
+            start = closer.evaluate(text, 0)
         if start is None:
             say("BUILD ERROR or missing function")
             return BUILD_ERROR, out
@@ -86,7 +106,7 @@ def write(cfg, unit: dict, symbol: str, text: str, jobs: int = 2, rounds: int = 
         for rnd in range(rounds):
             batch: list[tuple[str, str, object]] = []
             for state in beam:
-                batch += [(lab, new, state) for lab, new in candidates(closer, state, prefer, seen, limit)]
+                batch += [(lab, new, state) for lab, new in candidates(closer, state, prefer, seen, limit, shape)]
             if not batch:
                 break
             results = closer.evaluate_all([new for _, new, _ in batch])
@@ -107,11 +127,21 @@ def write(cfg, unit: dict, symbol: str, text: str, jobs: int = 2, rounds: int = 
                     out.update(exact=True, labels=r.labels, text=final, best=100.0)
                     return OK, out
                 say(f"  exact but refused ({' + '.join(r.labels)}): {'; '.join(verdict.reasons)[:300]}")
+            if verbose:
+                for r in sorted(scored, key=lambda r: r.key)[:verbose]:
+                    say(f"    {r.percent:6.2f}%  sat {r.sat}  wrong {r.wrong}  shape {r.shape_rows}  {' + '.join(r.labels)[:150]}")
             if scored and scored[0].key < best.key:
                 best = scored[0]
             say(f"  round {rnd + 1}: {len(batch)} compiles, best {best.percent:.2f}%"
                 + (f" ({' + '.join(best.labels)})" if getattr(best, "labels", None) else ""))
-            beam = [r for r in scored if r.percent < 100.0][:width]
+            beam, codes = [], set()
+            for r in sorted((r for r in scored if r.percent < 100.0), key=lambda r: (r.key[:-1], edit_size(text, r.text))):
+                if r.code and r.code in codes:
+                    continue                # the same code from another edit: one state is enough
+                codes.add(r.code)
+                beam.append(r)
+                if len(beam) >= width:
+                    break
         out.update(exact=False, best=best.percent, labels=getattr(best, "labels", []),
                    best_text=best.text if best is not start else None)
         return MISMATCH, out
@@ -136,7 +166,9 @@ def run(cfg, args: argparse.Namespace) -> int:
         return USAGE
     path = Path(args.source) if args.source else cfg.root / unit["metadata"]["source_path"]
     text = path.read_text()
-    code, res = write(cfg, unit, symbol, text, jobs=args.jobs or 2, rounds=args.rounds, limit=160 if args.limit == 40 else args.limit)
+    code, res = write(cfg, unit, symbol, text, jobs=args.jobs or 2, rounds=args.rounds,
+                      limit=160 if args.limit == 40 else args.limit, shape=getattr(args, "shape", False),
+                      verbose=8 if getattr(args, "verbose", False) else 0)
     from ...core.usage import note
     note(unit=unit["name"], function=symbol, score_before=res.get("start"), score_after=res.get("best"),
          compiled=res.get("compiles"))

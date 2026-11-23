@@ -29,7 +29,7 @@ class GuardTest(unittest.TestCase):
         names = [r.name for r in SOURCE_RULES]
         self.assertEqual(names, ["copy-modify", "ternary-into-if", "decl-list", "expr-not-local", "hoist-counter",
                                  "inline-unwrap", "inline-wrap", "decl-slot-order", "inline-depth", "readback-global",
-                                 "cast-mask", "param-order", "hoist-decl", "decl-layout"])
+                                 "cast-mask", "param-order", "hoist-decl", "decl-layout", "tier-shape"])
         self.assertFalse(set(names) & {r.name for r in RULES})
 
 

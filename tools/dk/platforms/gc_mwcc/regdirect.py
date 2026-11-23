@@ -303,6 +303,11 @@ def candidates(site: Site, diag: Diagnosis, values: list | None, wanted: list, r
             for label, edits in gen(site, lines):
                 add(f"directed:{rule}", f"{label} [{tag}]", edits)
 
+    def tier_rows(lines, tag):
+        from . import tiermoves                     # change a value's tier: helper written out or folded, local out
+        for kind, label, new in tiermoves.candidates(site, inside({ln + d for ln in lines for d in (-1, 0, 1)}) or None):
+            add(f"directed:{kind}", f"{label} [{tag}]", new)
+
     decls = single_decls(site)
     if diag.kind == "order":
         if wanted:
@@ -343,16 +348,20 @@ def candidates(site: Site, diag: Diagnosis, values: list | None, wanted: list, r
                         for label, edits in _name_operand(site, ln):
                             add("directed:name-temp", f"{label} [{tag}]", edits)
                 rules_at(CROSS_TIER_TEMP_RULES, {ln for v in temps for ln in (_line0(v),) if ln is not None}, tag)
+                tier_rows(r.lines, tag)
             elif r.cell == "same-phase":
                 rules_at(ORDER_RULES_SAME_PHASE, r.lines, tag)
                 if (_phase(r.a) or "").startswith("cse") or (_phase(r.b) or "").startswith("cse"):
                     local_rows(r.lines, tag)
+                tier_rows(r.lines, tag)
             elif r.cell == "front-inline":
                 local_rows(r.lines, tag)
                 rules_at(("inline-helper", "helper-params", "name-value", "inline-local"), r.lines, tag)
+                tier_rows(r.lines, tag)
             else:                                   # code-eval
                 rules_at(ORDER_RULES_CODE, r.lines, tag)
                 local_rows(r.lines, tag)
+                tier_rows(r.lines, tag)
     elif diag.kind == "stuck":
         lines = diag.wrong_lines | set(diff_lines)
         local_rows({ln + d for ln in lines for d in (-1, 0, 1)}, "stuck")
@@ -361,6 +370,7 @@ def candidates(site: Site, diag: Diagnosis, values: list | None, wanted: list, r
                 add("directed:fold", f"{v.name} folded into its one use [stuck]", _fold_single_use(site, v.name))
                 add("directed:join", f"{v.name} initialised where declared [stuck]", _join_init(site, v.name))
         rules_at(STUCK_RULES, lines, "stuck")
+        tier_rows(lines, "stuck")
         for v in (values or []):
             if not v.ok and v.line and lo <= v.line - 1 <= hi:
                 for label, edits in _name_operand(site, v.line - 1):

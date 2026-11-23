@@ -144,7 +144,7 @@ class Context:
                 return self._statics[name]
         fn = _demangled(name)
         static = False
-        if fn is not None and fn.quals and not fn.special and not re.match(r"vf\d", name) and name in self.entries \
+        if fn is not None and fn.quals and not fn.const and not fn.special and not re.match(r"vf\d", name) and name in self.entries \
                 and all(t.reg in ("gpr", "fpr") for t in fn.params):
             n = sum(t.reg == "gpr" for t in fn.params)
             try:
@@ -503,7 +503,8 @@ def _solve_lifted(ctx: Context, name: str, sym, insns, command: str, work: Path,
         return result
     static_in = this_type if known_class and ctx.is_static(name) else None      # a static member: no this
     known_class = known_class and not static_in
-    render = lambda *a, **k: gen.render_tu(*a, static_in=static_in, **k)
+    dm = _demangled(name)
+    render = lambda *a, **k: gen.render_tu(*a, static_in=static_in, const_member=bool(dm and dm.const), **k)
     try:
         lifted = gen.lift(insns, ctx.literal, known_class, ctx.signature, ctx.vsignature(this_type if known_class else None),
                           callers=callers, params=_own_params(ctx, name, bool(static_in)), own=own, statics=ctx.is_static)

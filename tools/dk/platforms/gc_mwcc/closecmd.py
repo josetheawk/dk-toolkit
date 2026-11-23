@@ -289,8 +289,18 @@ class Closer:
         if self.accessors is None:
             from .shaperules import project_accessors
             self.accessors = project_accessors(self.cfg.root, e.text)
-        return rewrites.Site(e.text, body, focus or None, not self.c, members=self.members, prefer=prefer,
+        site = rewrites.Site(e.text, body, focus or None, not self.c, members=self.members, prefer=prefer,
                              accessors=self.accessors, guards=True)    # every result is stripped of guard lines
+        site.header_paths = self.header_paths()                       # tiermoves: the headers' inline helpers
+        return site
+
+    def header_paths(self) -> list[Path]:
+        if getattr(self, "_headers", None) is None:
+            try:
+                self._headers = [self.cfg.root / h for h in quoted_includes(self.cfg, self.source)]
+            except OSError:
+                self._headers = []
+        return self._headers
 
     def proposals(self, e: Eval, seen: set[str]) -> list[tuple[str, str, str]]:
         """(rule, label, source) to try from one beam state: the rank solver's orders first, then each

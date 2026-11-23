@@ -73,7 +73,8 @@ def released():
             fcntl.flock(_lock_file, fcntl.LOCK_EX)
 
 
-NINJA_TIMEOUT = 180  # seconds; a full re-split + link takes ~2 s, so this is a hang
+NINJA_TIMEOUT = int(os.environ.get("DK_NINJA_TIMEOUT", "180"))  # seconds; a re-split + link takes ~2 s, so this is a hang
+# (a fresh clone assembles every asm unit first: give that one DK_NINJA_TIMEOUT=1800)
 
 
 def run_ninja(root: Path, targets: list[str] | None = None, timeout: int = NINJA_TIMEOUT) -> subprocess.CompletedProcess:

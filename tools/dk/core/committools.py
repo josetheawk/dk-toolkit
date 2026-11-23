@@ -40,6 +40,24 @@ def _working_changes(cfg: Config) -> list[str]:
     return sorted(set(tracked) | set(new))
 
 
+def expand_paths(root, paths: list[str]) -> list[str]:
+    """Repo-relative paths with each directory replaced by the files under it that differ from HEAD (tracked
+    changes, deletions and untracked files): a directory has no content of its own to commit."""
+    from pathlib import Path
+    out: list[str] = []
+    for p in paths:
+        f = Path(p) if Path(p).is_absolute() else Path(root) / p
+        rel = str(f.resolve().relative_to(Path(root).resolve())) if f.exists() else p.rstrip("/")
+        if not f.is_dir():
+            out.append(rel)
+            continue
+        changed = subprocess.run(["git", "diff", "--name-only", "HEAD", "--", rel], cwd=root, capture_output=True, text=True).stdout.split()
+        new = subprocess.run(["git", "ls-files", "--others", "--exclude-standard", "--", rel], cwd=root,
+                             capture_output=True, text=True).stdout.split()
+        out += sorted(set(changed) | set(new))
+    return list(dict.fromkeys(out))
+
+
 def _failed_source(cfg: Config, detail: str) -> str | None:
     """The source of the first object whose compile failed in a clean build's output."""
     import re
@@ -62,6 +80,12 @@ def run(cfg: Config, args: argparse.Namespace) -> int:
         work = [p for p in _working_changes(cfg) if p.startswith(INTEGRATED) and p not in args.exclude]
         args.paths = sorted(set(args.paths) | set(work))
         print(f"integrating {len(args.paths)} changed file(s) of the working tree")
+    if args.paths and not args.integrate:
+        given = list(args.paths)
+        args.paths = expand_paths(cfg.root, args.paths)
+        if given and not args.paths:
+            print(f"error: nothing under {', '.join(given)} differs from HEAD")
+            return USAGE
     if not args.paths:
         print("error: give PATH... or --integrate")
         return USAGE

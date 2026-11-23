@@ -38,6 +38,9 @@ Each keeps the function's meaning and changes what the compiler names, copies or
   first assigns it.
 - decl-layout: one block's scalar and pointer locals in every order (bounded), lists split, initializers kept in
   place (declorder.py, also `regs --write`).
+- tier-shape: a value moved between the temporary and named-local tiers: an inline helper written out (early
+  returns as assignments) or a hand copy folded back into a call, a result local returned at once or gathered,
+  an address named once, a local written out at up to 6 uses (tiermoves.py, also `regs --write --shape`).
 
 Legality comes from the parse (cbody), conservatively: pure expressions, scalars and pointers, nothing
 written in between, no name captured. Where a rewrite is only the same when two types are equal (the copy
@@ -385,7 +388,7 @@ def _mod_form(site: Site, use: Expr, par: Expr | None, init: Expr, parent_of: di
     return up, f"{wrap(site, x)} % {wrap(site, n)}"
 
 
-def r_expr_not_local(site: Site, chain: bool = True):
+def r_expr_not_local(site: Site, chain: bool = True, max_uses: int = 2):
     for s in stmts_of(site, "decl"):
         if not _scalar_decl(site, s) or not site.in_block(s):
             continue
@@ -395,7 +398,7 @@ def r_expr_not_local(site: Site, chain: bool = True):
             continue
         block, i = site.parents[id(s)]
         uses, guarded = _uses(site, s.end, block.end, d.name)
-        if not 1 <= len(uses) <= 2 or _ids(site, block.start, s.start, d.name):
+        if not 1 <= len(uses) <= max_uses or _ids(site, block.start, s.start, d.name):
             continue
         if _addressed(site, d.name) or not _stable(site, d.init, s.end, max(uses) + len(d.name)):
             continue
@@ -1529,7 +1532,16 @@ RULES: list[Rule] = [
     Rule("decl-layout", "Locals reachable in the target's colour order (`regs --reach`) behind a list or initialised declaration",
          "one block's scalar and pointer locals declared in another order, lists split, initializers kept in place "
          "(declorder.py; `regs --write`)", ("regs", "order"), lambda site: _decl_order(site)),
+    Rule("tier-shape", "A local and a compiler temporary coloured in the other order (`regs --reach`: cross-tier rule)",
+         "a helper written out (early returns as assignments) or folded back into a call, a result local returned at "
+         "once or gathered, an address named once, a local written out at up to 6 uses (tiermoves.py)",
+         ("regs", "order"), lambda site: _tier_shape(site)),
 ]
+
+
+def _tier_shape(site):
+    from .tiermoves import r_tier_shape
+    return r_tier_shape(site)
 
 
 def _decl_order(site):

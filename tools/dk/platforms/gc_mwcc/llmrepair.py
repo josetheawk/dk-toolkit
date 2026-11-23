@@ -163,3 +163,34 @@ def rank_key(res: dict, rank: str = "shape") -> tuple:
     if not res.get("compiled"):
         return (0, 0, -1.0)
     return (1 if res.get("exact") else 0, 1 if rank == "shape" and res.get("shape_equal") else 0, res.get("percent", 0.0))
+
+
+_ACCESS = {"lwz": "int", "stw": "int", "lwzu": "int", "lfs": "float", "stfs": "float", "lfd": "double",
+           "stfd": "double", "lbz": "unsigned char", "stb": "unsigned char", "lha": "short", "lhz": "unsigned short",
+           "sth": "short"}
+_extern_cache: dict[str, str | None] = {}
+
+
+def data_extern(asm_dir, name: str) -> str | None:
+    """`extern T name;` for a data symbol of the original that no source declares yet (an unstripped
+    binary names its statics, so a model writes them): T from the instruction that accesses it in the
+    target asm (lwz -> int, lfs -> float, ...; an address taken -> char[]). None when the asm never
+    names it (an invented name)."""
+    if not re.fullmatch(r"[A-Za-z_]\w*", name):
+        return None
+    if name not in _extern_cache:
+        found = None
+        pat = re.compile(r"\*/\s+(\w+)\.?\s+[^\n]*?(?<![\w\"])" + re.escape(name) + r"@(?:sda21|l|ha)\b")
+        for f in sorted(asm_dir.rglob("*.s")):
+            text = f.read_text(errors="replace")
+            if name + "@" not in text:
+                continue
+            for m in pat.finditer(text):
+                if m.group(1) in _ACCESS:
+                    found = _ACCESS[m.group(1)]
+                    break
+            found = found or "char"
+            break
+        _extern_cache[name] = None if found is None else (f"extern char {name}[];" if found == "char"
+                                                          else f"extern {found} {name};")
+    return _extern_cache[name]
