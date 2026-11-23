@@ -49,6 +49,18 @@ Verified on a run of about 16 parallel agents against one shared working tree. T
   2. The coordinator runs a final integration and stops any periodic integrator. With worktrees: list them (none may hold uncommitted work), then remove them.
   3. The coordinator exports the toolkit and records the open leads for the next session.
 
+## Working a hard function: the coach loop
+
+A hard function is a near miss the unattended searches left. A cheaper model closes most of them when each step is a named recipe, not a judgement; keep the strongest model for the ones this loop hands back.
+
+1. **Diagnose before editing, with the compiler's own records.** One command (`./dk coach UNIT FN`) puts the function in a class and names the rule that decided: order-only (the allocator's "colour A before B" rules), rows (operands, copies, re-reads), stuck (no order reaches the target: a value is missing or extra), schedule (registers right, rows moved), shape (instruction counts differ). Why: the diff says what differs, the record says which rule decided; a worker that reads only the diff retries declaration orders.
+2. **Take the recipes in the printed order, one at a time.** Each recipe is one edit pattern (2-3 variants in one `try --oracle` call) or one capped search command. Why: recipes are ranked by how often they closed a function of that class. Apply: a variant holds only what it changes (a helper or inline alone is merged by name), starts with `// label: <recipe>`, and the `best:` line names the winner by its key.
+3. **Count rules and class, never percent.** A step that turns ten rules into one, or `stuck` into `order-only`, is progress even when the percent drops; the last step is often exact. Keep such an edit and diagnose again.
+4. **Work one rule at a time: helper and type rules first, declaration order last.** A helper boundary, a parameter type or a variable's identity changes which values exist, so every declaration-order result before it is void.
+5. **Stop rules.** Three edits with the same diagnosis, two recipes on a `stuck` or `schedule` function without a class change, or 15 minutes: restore the best source, write the class and rules in the save note, take the next function. A note with the rules is the hand-over to the stronger model.
+6. **Every search is capped** in jobs and seconds, and a variant someone compiled before is not compiled again (the attempt memo). Apply: run a recipe's search in the foreground with a shell timeout above its printed `--max-seconds`; it ends with one `result:` line (best key, or nothing found in N compiles).
+7. **Changes outside the function body go on a review list** (a helper's signature, a header inline, a prototype), each with the other functions scored before and after.
+
 ## Refinement passes
 
 Every few units, revisit your own earlier units and replace placeholders that new evidence explains. Evidence includes:

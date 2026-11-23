@@ -58,6 +58,21 @@ class TryTest(unittest.TestCase):
         self.assertIsNotNone(definition('extern "C" int g() {\n    return 1;\n}\n', "g"))
 
 
+class AttemptKey(unittest.TestCase):
+    """The attempt memo's key: the definition, plus the lines a variant adds outside it."""
+    BASE = "static inline int H(int a) { return a; }\n\nint f(int x) {\n    return H(x);\n}\n"
+
+    def test_same_body_with_another_helper_is_another_attempt(self):
+        from tools.dk.platforms.gc_mwcc.trycmd import attempt_key
+        plain = attempt_key(self.BASE, "f", self.BASE)
+        self.assertEqual(plain, attempt_key(self.BASE, "f"))                    # old keys stay valid
+        self.assertEqual(plain, attempt_key(self.BASE.replace("    return", "\treturn"), "f", self.BASE))
+        helper = "static inline int G(int a) { return a + 0; }\n" + self.BASE
+        self.assertNotEqual(plain, attempt_key(helper, "f", self.BASE))
+        other = "static inline int G(int a) { return 0 + a; }\n" + self.BASE
+        self.assertNotEqual(attempt_key(helper, "f", self.BASE), attempt_key(other, "f", self.BASE))
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -85,3 +100,92 @@ class ShowRowsTest(unittest.TestCase):
         self.assertEqual(a.show, -1)
         self.assertEqual(p.parse_args(["u", "f", "--show", "2", "--show-rows", "0"]).show_rows, 0)
         self.assertIn("atoms", next(x for x in p._actions if "--show" in x.option_strings).help)
+
+
+class MergeVariant(unittest.TestCase):
+    """A variant with only helpers or inlines is merged into the unit by name; the function stays."""
+    SRC = ("struct A {\n    int get() { return x; }\n    int x;\n};\n\n"
+           "static inline int h(int x) {\n    return x;\n}\n\n"
+           "int f(A* a) {\n    return h(a->get());\n}\n\nint g() { return h(1); }\n")
+
+    def merge(self, chunk, src=None):
+        from tools.dk.platforms.gc_mwcc.trycmd import definition, merge_variant
+        src = src or self.SRC
+        return merge_variant(src, "f", chunk, definition(src, "f"))
+
+    def test_a_helper_alone_replaces_its_definition_and_keeps_the_function(self):
+        text, note = self.merge("static inline int h(int x) {\n    return x + 0;\n}\n")
+        self.assertEqual(text, self.SRC.replace("    return x;\n}\n\nint f", "    return x + 0;\n}\n\nint f"))
+        self.assertIn("replaced h", note)
+        self.assertIn("f kept as it is", note)
+
+    def test_a_member_written_qualified_replaces_the_in_class_one(self):
+        text, _ = self.merge("int A::get() { return x + 1; }\n")
+        self.assertIn("struct A {\n    int get() { return x + 1; }", text)
+        self.assertEqual(text.count("get()"), 2)                                 # the definition and the call
+
+    def test_a_new_helper_and_a_declaration_go_in_before_the_first_replaced_one(self):
+        text, note = self.merge("extern int k;\nstatic inline int j(int x) { return x + k; }\n"
+                                "static inline int h(int x) {\n    return j(x);\n}\n")
+        self.assertLess(text.index("extern int k;"), text.index("int j("))
+        self.assertLess(text.index("int j("), text.index("int h("))
+        self.assertIn("return j(x);", text)
+        self.assertIn("added j", note)
+
+    def test_a_variant_with_the_function_still_replaces_it(self):
+        text, note = self.merge("int f(A* a) {\n    return a->x;\n}\n")
+        self.assertIn("return a->x;", text)
+        self.assertEqual(note, "")
+
+    def test_what_cannot_be_merged_is_named(self):
+        from tools.dk.platforms.gc_mwcc.trycmd import MergeError
+        with self.assertRaisesRegex(MergeError, "without a `}`"):
+            self.merge("static inline int h(int x) {\n    return x;\n")
+        with self.assertRaisesRegex(MergeError, "defines no function"):
+            self.merge("int k = 3;\n")
+        overloads = self.SRC + "\nstatic int h(float y) { return 2; }\n"          # same parameter count
+        with self.assertRaisesRegex(MergeError, "h has 2 definitions"):
+            self.merge("static int h(float y) { return 3; }\n", overloads)
+        from tools.dk.platforms.gc_mwcc.trycmd import merge_variant
+        with self.assertRaisesRegex(MergeError, "not written yet"):
+            merge_variant("int g() { return 1; }\n", "f", "static int h() { return 1; }\n", (0, 0))
+
+
+class VariantLabels(unittest.TestCase):
+    """Each variant is numbered and labelled, says what it changed, and repeats are collapsed."""
+
+    def test_label_line_names_the_variant(self):
+        from tools.dk.platforms.gc_mwcc.trycmd import variant_label
+        self.assertEqual(variant_label("// label: own counter\nint f() {}\n"), ("own counter", "int f() {}\n"))
+        self.assertEqual(variant_label("int f() {}\n"), ("", "int f() {}\n"))
+
+    def test_change_summary_names_the_touched_definition_and_first_line(self):
+        from tools.dk.platforms.gc_mwcc.trycmd import change_summary
+        src = MergeVariant.SRC
+        new = src.replace("    return x;\n", "    int y = x;\n    return y;\n")
+        s = change_summary(src, new)
+        self.assertTrue(s.startswith("h: +2 -1 lines, first line 7: int y = x;"), s)
+        self.assertEqual(change_summary(src, src), "(same as the current source)")
+
+    def test_duplicates_are_collapsed_onto_the_first(self):
+        from tools.dk.platforms.gc_mwcc.trycmd import Variant, mark_duplicates
+        vs = [Variant(1, "a", "", "X"), Variant(2, "b", "", "Y"), Variant(3, "c", "", "X"), Variant(4, "d", "", "S"),
+              Variant(5, "e", "", None, error="bad")]
+        mark_duplicates(vs, "S")
+        self.assertEqual([v.same_as for v in vs], ["", "", "v1 [a]", "the current source", ""])
+        self.assertEqual(vs[0].tag, "v1 [a]")
+
+    def test_best_line_gives_the_key_and_why(self):
+        from tools.dk.platforms.gc_mwcc import tryatoms
+        base = tryatoms.Row((), "", percent=97.0, key=(0, 3, -1, 4, -97.0, 9, 0), e=object(), rules_left=["r1", "r2"])
+        best = tryatoms.Row((), "", percent=96.5, key=(0, 1, -2, 2, -96.5, 9, 1), e=object(), rules_left=["r1"],
+                            name="v2 [x.cpp#2]", note="f: +1 -1 lines")
+        line = tryatoms.best_line(best, base, [], True)
+        self.assertIn("best: v2 [x.cpp#2]", line)
+        self.assertIn("shape 1, rules left 1, sat 2, wrong 2, 96.50%", line)
+        self.assertIn("better than now", line)
+        self.assertIn("fewest shape rows", line)
+        plain = tryatoms.best_line(tryatoms.Row((), "", percent=90.0, key=(0, False, -90.0), name="v1 [a]"),
+                                   tryatoms.Row((), "", percent=95.0, key=(0, False, -95.0)), [], False)
+        self.assertIn("no better than now", plain)
+        self.assertEqual(tryatoms.describe(best, [], long=True), "v2 [x.cpp#2]: f: +1 -1 lines")

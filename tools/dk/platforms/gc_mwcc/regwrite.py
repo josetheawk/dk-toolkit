@@ -75,14 +75,56 @@ def rule_names(closer: Closer) -> frozenset:
     return frozenset(names)
 
 
+def key_text(e) -> str:
+    """A search state's ranking key in words (closecmd.Eval.key): shape rows, rules satisfied, wrong values, %."""
+    if getattr(e, "right", None) is None:
+        return f"{e.percent:.2f}%"
+    return f"shape {e.shape_rows}, sat {e.sat}, wrong {e.wrong}, {e.percent:.2f}%"
+
+
+def result_line(code: int | None, out: dict) -> str:
+    """The one line every `regs --write` run ends with (before its `next:` hint): what it found, in how many
+    compiles and seconds. `code` None: the search stopped on an error."""
+    n, t = out.get("compiles", 0), f"{out.get('seconds', 0.0):.0f} s"
+    cap = " (time cap reached)" if out.get("timed_out") else ""
+    if out.get("exact"):
+        return f"result: EXACT ({' + '.join(out.get('labels') or [])}) in {n} compiles, {t}"
+    if out.get("start") == 100.0 and code == OK:
+        return "result: already exact, nothing to do"
+    if code is None:
+        return f"result: nothing found: the search stopped on an error ({n} compiles, {t})"
+    if code == BUILD_ERROR:
+        return f"result: nothing found: the start does not compile ({n} compiles, {t})"
+    if out.get("best_key"):
+        return (f"result: best key found: {out['best_key']} ({' + '.join(out.get('labels') or [])}; start "
+                f"{out.get('start_key', '?')}) in {n} compiles, {t}{cap}; not exact")
+    return f"result: nothing found in {n} compiles, {t}{cap}"
+
+
 def write(cfg, unit: dict, symbol: str, text: str, jobs: int = 2, rounds: int = 2, limit: int = 160,
-          width: int = 2, say=print, shape: bool = False, verbose: int = 0, computed: bool = False) -> tuple[int, dict]:
-    """(exit code, result) for one function; result["text"] is the judged exact source when found. `shape`
-    adds the shape moves for cross-tier and temp/temp rules (regdirect's rows, tiermoves.py)."""
+          width: int = 2, say=print, shape: bool = False, verbose: int = 0, computed: bool = False,
+          max_seconds: int = 0, out: dict | None = None) -> tuple[int, dict]:
+    """(exit code, result) for one function (filled into `out` when given); result["text"] is the judged exact source when found. `shape`
+    adds the shape moves for cross-tier and temp/temp rules (regdirect's rows, tiermoves.py). result["seconds"]
+    is the wall time, also when the search stops on an error (`run` prints result_line from it)."""
+    import time
+    t0 = time.monotonic()
+    out = {} if out is None else out
+    out["compiles"] = 0
+    try:
+        return _write(cfg, unit, symbol, text, jobs, rounds, limit, width, say, shape, verbose, computed,
+                      max_seconds, out)
+    finally:
+        out["seconds"] = time.monotonic() - t0
+
+
+def _write(cfg, unit, symbol, text, jobs, rounds, limit, width, say, shape, verbose, computed, max_seconds,
+           out: dict) -> tuple[int, dict]:
     shape = shape or computed           # computed = shape + tiercompute.py's rewrites first
-    closer = Closer(cfg, unit, symbol, Options(moves="tier-compute" if computed else "directed" if shape else "oracle", jobs=jobs, per_state=limit),
+    closer = Closer(cfg, unit, symbol, Options(moves="tier-compute" if computed else "directed" if shape else "oracle", jobs=jobs, per_state=limit,
+                                               max_seconds=max_seconds),
                     log=lambda s: None)
-    out: dict = {"unit": unit["name"], "function": symbol, "compiles": 0}
+    out.update(unit=unit["name"], function=symbol)
     try:
         start = closer.evaluate(text, 0)
         if start is None and closer.temps:
@@ -111,7 +153,8 @@ def write(cfg, unit: dict, symbol: str, text: str, jobs: int = 2, rounds: int = 
             if not batch:
                 break
             results = closer.evaluate_all([new for _, new, _ in batch])
-            out["compiles"] += len(batch)
+            ran = sum(1 for r in results if r is not None) if closer.timed_out else len(batch)
+            out["compiles"] += ran
             scored = []
             for (lab, new, parent), r in zip(batch, results):
                 if r is None:
@@ -124,7 +167,7 @@ def write(cfg, unit: dict, symbol: str, text: str, jobs: int = 2, rounds: int = 
                     break
                 verdict, final = closer.final_check(r, text, before)
                 if verdict.ok:
-                    say(f"  round {rnd + 1}: {len(batch)} compiles: EXACT with {' + '.join(r.labels)}")
+                    say(f"  round {rnd + 1}: {ran} compiles: EXACT with {' + '.join(r.labels)}")
                     out.update(exact=True, labels=r.labels, text=final, best=100.0)
                     return OK, out
                 say(f"  exact but refused ({' + '.join(r.labels)}): {'; '.join(verdict.reasons)[:300]}")
@@ -133,8 +176,13 @@ def write(cfg, unit: dict, symbol: str, text: str, jobs: int = 2, rounds: int = 
                     say(f"    {r.percent:6.2f}%  sat {r.sat}  wrong {r.wrong}  shape {r.shape_rows}  {' + '.join(r.labels)[:150]}")
             if scored and scored[0].key < best.key:
                 best = scored[0]
-            say(f"  round {rnd + 1}: {len(batch)} compiles, best {best.percent:.2f}%"
+            say(f"  round {rnd + 1}: {ran} compiles, best {best.percent:.2f}%"
                 + (f" ({' + '.join(best.labels)})" if getattr(best, "labels", None) else ""))
+            if closer.timed_out:
+                say(f"  time cap ({max_seconds} s) reached after {out['compiles']} compiles: stopped with the best "
+                    f"so far; not every candidate was tried (--max-seconds N to change it, 0 = none)")
+                out["timed_out"] = True
+                break
             beam, codes = [], set()
             for r in sorted((r for r in scored if r.percent < 100.0), key=lambda r: (r.key[:-1], edit_size(text, r.text))):
                 if r.code and r.code in codes:
@@ -144,7 +192,9 @@ def write(cfg, unit: dict, symbol: str, text: str, jobs: int = 2, rounds: int = 
                 if len(beam) >= width:
                     break
         out.update(exact=False, best=best.percent, labels=getattr(best, "labels", []),
-                   best_text=best.text if best is not start else None)
+                   best_text=best.text if best is not start else None,
+                   best_key=key_text(best) if best is not start and best.key < start.key else None,
+                   start_key=key_text(start))
         return MISMATCH, out
     finally:
         shutil.rmtree(closer.work, ignore_errors=True)
@@ -167,11 +217,17 @@ def run(cfg, args: argparse.Namespace) -> int:
         return USAGE
     path = Path(args.source) if args.source else cfg.root / unit["metadata"]["source_path"]
     text = path.read_text()
-    code, res = write(cfg, unit, symbol, text, jobs=args.jobs or 2, rounds=max(args.rounds, 3) if getattr(args, 'computed', False) else args.rounds,
-                      limit=160 if args.limit == 40 else args.limit, shape=getattr(args, "shape", False),
-                      computed=getattr(args, "computed", False),
-                      width=4 if getattr(args, "computed", False) else 2,
-                      verbose=8 if getattr(args, "verbose", False) else 0)
+    from .jobs import resolve
+    code, res = None, {}
+    try:
+        code, res = write(cfg, unit, symbol, text, jobs=resolve(args.jobs, cfg, cap=2),
+                          max_seconds=getattr(args, "max_seconds", 300) or 0, rounds=max(args.rounds, 3) if getattr(args, 'computed', False) else args.rounds,
+                          limit=160 if args.limit == 40 else args.limit, shape=getattr(args, "shape", False),
+                          computed=getattr(args, "computed", False),
+                          width=4 if getattr(args, "computed", False) else 2,
+                          verbose=8 if getattr(args, "verbose", False) else 0, out=res)
+    finally:
+        print(result_line(code, res))
     from ...core.usage import note
     note(unit=unit["name"], function=symbol, score_before=res.get("start"), score_after=res.get("best"),
          compiled=res.get("compiles"))

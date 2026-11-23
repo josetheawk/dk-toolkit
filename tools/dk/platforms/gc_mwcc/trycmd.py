@@ -3,12 +3,16 @@
   ./dk try <unit> <fn> VARIANTS.cpp [--apply]
   ./dk try <unit> <fn> [VARIANTS.cpp] [--replace OLD NEW]… [--atoms FILE] [--grid] [--oracle]   (tryatoms.py)
 
-VARIANTS.cpp holds the alternatives, separated by lines `// ---`. Each one replaces the function's
-definition in the unit's source (it may bring its own helpers, types or statics with it), is
-compiled privately in parallel (a function it defines again, such as an inline helper it rewrites,
-replaces the source's copy), and is reported with the function's score and any function of the
-unit that it makes worse. `--apply` writes the best one into the source when it is exact and
-nothing else got worse.
+VARIANTS.cpp holds the alternatives, separated by lines `// ---`; a variant may start with a line
+`// label: …` that names it. A variant that defines the function replaces its definition in the unit's
+source (it may bring its own helpers, types or statics with it; a function it defines again, such as an
+inline helper it rewrites, replaces the source's copy). A variant that defines only helpers or inlines
+is merged by name: each definition replaces the unit's one of that name and the function stays as it
+is (merge_variant; what cannot be merged is named, not compiled). Each is compiled privately in
+parallel and reported as `vK [label or FILE#K]` with the function's score, a one-line summary of what it
+changed, any function of the unit that it makes worse, `same code as …` for a repeat; a variant whose
+text repeats an earlier one is collapsed, not compiled; the last line says which is best and why.
+`--apply` writes the best one into the source when it is exact and nothing else got worse.
 
 Why: the inner loop of matching by hand is "write three versions of this body, see which one
 scores best"; without this every agent scripts it again (copy the file, splice, compile, score).
@@ -18,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import shutil
+from dataclasses import dataclass
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -161,12 +166,21 @@ def definition(src: str, symbol: str) -> tuple[int, int] | None:
     return f.head_start, f.close + 1
 
 
-def attempt_key(text: str, symbol: str) -> str:
+def attempt_key(text: str, symbol: str, base: str | None = None) -> str:
     """The attempt memo's key for a unit source: its definition of the function (core/attempts.py), so the
-    same definition is the same attempt whether `try`, its atoms or `close` wrote it."""
+    same definition is the same attempt whether `try`, its atoms or `close` wrote it. With `base` (the unit's
+    source the variant was made from), the lines the variant adds OUTSIDE the definition count too: two
+    variants with one body and different helpers are different attempts."""
     from ...core import attempts
     span = definition(text, symbol)
-    return attempts.key(text[span[0]:span[1]] if span else text)
+    body = text[span[0]:span[1]] if span else text
+    extra = ""
+    bspan = definition(base, symbol) if base is not None and span else None
+    if bspan:
+        old = {line.strip() for line in (base[:bspan[0]] + base[bspan[1]:]).splitlines()}
+        extra = "\n".join(line.strip() for line in (text[:span[0]] + text[span[1]:]).splitlines()
+                          if line.strip() and line.strip() not in old)
+    return attempts.key(body + ("\n//+ outside the definition\n" + extra if extra else ""))
 
 
 def spliced(src: str, span: tuple[int, int], chunk: str) -> str:
@@ -205,6 +219,144 @@ def variant_text(src: str, symbol: str, chunk: str, span: tuple[int, int],
         return spliced(src, span, chunk)
     again = (locate or (lambda t: definition(t, symbol)))(base)
     return spliced(base, again if again is not None else span, chunk)
+
+
+class MergeError(ValueError):
+    """A variant that cannot be merged into the unit; the message names the definition at fault."""
+
+
+LABEL = "// label:"
+
+
+def variant_label(chunk: str) -> tuple[str, str]:
+    """(label, chunk without it): a variant may start with a line `// label: …` that names it in the output."""
+    first, _, rest = chunk.partition("\n")
+    if first.strip().startswith(LABEL):
+        return first.strip()[len(LABEL):].strip(), rest.lstrip("\n")
+    return "", chunk
+
+
+def _balance(chunk: str) -> None:
+    try:
+        toks = cbody.tokens(chunk)
+    except Exception as e:                           # an unterminated string or comment
+        raise MergeError(f"the variant does not tokenize ({e})") from None
+    depth = {"{": 0, "(": 0}
+    for t in toks:
+        if t.kind == "op" and t.text in "{}()":
+            k = "{" if t.text in "{}" else "("
+            depth[k] += 1 if t.text in "{(" else -1
+            if depth[k] < 0:
+                raise MergeError(f"the variant has an unmatched `{t.text}` at line {chunk.count(chr(10), 0, t.start) + 1}")
+    for k, close in (("{", "}"), ("(", ")")):
+        if depth[k]:
+            raise MergeError(f"the variant has {depth[k]} `{k}` without a `{close}`: a definition does not parse")
+
+
+def _same_definition(src: str, src_fns: list, src_spans, chunk: str, f, chunk_spans) -> list:
+    """The unit's definitions the variant's function `f` replaces: same name and scope (either may be written
+    qualified or inside its class/namespace), then the same parameter count when several remain."""
+    want = qualified(f, chunk_spans)
+    hits = [g for g in src_fns if g.name.split("::")[-1] == want[-1] and _suffix(qualified(g, src_spans), want)]
+    if len(hits) > 1:
+        n = _param_count(chunk, f)
+        hits = [g for g in hits if _param_count(src, g) == n] or hits
+    return hits
+
+
+def merge_variant(src: str, symbol: str, chunk: str, span: tuple[int, int], locate=None) -> tuple[str, str]:
+    """(unit text, note) for one variant. A variant that defines the function replaces it (variant_text). One
+    that defines only helpers or inlines is merged by name: each of its definitions replaces the unit's
+    definition of that name (the function itself stays as it is), a definition the unit does not have yet and
+    any declarations go in before the first replaced one. Raises MergeError naming what could not be merged."""
+    if candidates(chunk, symbol):
+        return variant_text(src, symbol, chunk, span, locate), ""
+    _balance(chunk)
+    fns = cbody.functions(chunk)
+    target = plain_name(symbol)
+    if span[0] == span[1]:
+        raise MergeError(f"{target} is not written yet, so the variant must define it (it defines "
+                         f"{', '.join(f.name for f in fns) or 'no function'})")
+    if not fns:
+        raise MergeError(f"the variant defines no function: neither {target} nor a helper parsed as a definition "
+                         f"(a definition needs its head and a {{ }} body)")
+    src_fns, src_spans, chunk_spans = cbody.functions(src), scopes(src), scopes(chunk)
+    edits, replaced, added, added_names, taken = [], [], [], [], set()
+    for f in fns:
+        body = chunk[f.head_start:f.close + 1]
+        hits = _same_definition(src, src_fns, src_spans, chunk, f, chunk_spans)
+        if len(hits) > 1:
+            where = ", ".join(f"line {src.count(chr(10), 0, g.head_start) + 1}" for g in hits[:4])
+            raise MergeError(f"{f.name} has {len(hits)} definitions in the unit with that parameter count ({where}): "
+                             f"write the variant with {target}'s whole definition instead")
+        if not hits:
+            added.append(body)
+            added_names.append(f.name)
+            continue
+        g = hits[0]
+        if g.head_start in taken:
+            raise MergeError(f"the variant defines {f.name} twice")
+        taken.add(g.head_start)
+        if "::" in f.name and "::" not in g.name:   # written qualified, defined inside its class in the unit
+            head = body[:f.open - f.head_start]
+            body = head.replace(f.name, g.name, 1) + body[f.open - f.head_start:]
+        edits.append((g.head_start, g.close + 1, body))
+        replaced.append(g.name)
+    rest, last = [], 0
+    for f in fns:
+        rest.append(chunk[last:f.head_start])
+        last = f.close + 1
+    rest.append(chunk[last:])
+    extra = "".join(rest)
+    meaningful = "\n".join(x for x in extra.splitlines() if x.strip() and not x.strip().startswith("//")).strip()
+    if added or meaningful:
+        top = [lo for lo, _hi, _b in edits if not any(a < lo < b for a, b, _n in src_spans)]
+        at = min(top + [span[0]])
+        at = src.rfind("\n", 0, at) + 1
+        text = "\n\n".join(x.strip("\n") for x in ([meaningful] if meaningful else []) + added)
+        edits.append((at, at, text + "\n\n"))
+    out = src
+    for lo, hi, new in sorted(edits, key=lambda e: e[0], reverse=True):
+        out = out[:lo] + new + out[hi:]
+    note = "merged: " + "; ".join(x for x in (
+        f"replaced {', '.join(replaced)}" if replaced else "",
+        f"added {', '.join(added_names)}" if added_names else "",
+        "declarations added" if meaningful else "") if x) + f"; {target} kept as it is"
+    return out, note
+
+
+def change_summary(before: str, after: str) -> str:
+    """One line for what a variant changed in the unit: the definitions it touched, lines added/removed and the
+    first changed line (its line number in the variant's unit text)."""
+    import difflib
+    a, b = before.splitlines(), after.splitlines()
+    lo = 0
+    while lo < min(len(a), len(b)) and a[lo] == b[lo]:
+        lo += 1
+    hi = 0
+    while hi < min(len(a), len(b)) - lo and a[-1 - hi] == b[-1 - hi]:
+        hi += 1
+    if lo == len(a) == len(b):
+        return "(same as the current source)"
+    plus = minus = 0
+    first, touched = None, []
+    lines_b = []
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(a=a[lo:len(a) - hi], b=b[lo:len(b) - hi],
+                                                        autojunk=False).get_opcodes():
+        if tag == "equal":
+            continue
+        plus, minus = plus + j2 - j1, minus + i2 - i1
+        lines_b += list(range(lo + j1, lo + max(j2, j1 + 1)))
+        if first is None:
+            first = (lo + j1 + 1, " ".join(b[lo + j1].split()) if j2 > j1 else "(lines removed)")
+    if first is None:
+        return "(whitespace only)"
+    for f in cbody.functions(after):
+        f0, f1 = after.count("\n", 0, f.head_start), after.count("\n", 0, f.close)
+        if any(f0 <= n <= f1 for n in lines_b):
+            touched.append(f.name)
+    where = ", ".join(touched[:3]) + (" …" if len(touched) > 3 else "") if touched else "outside any function"
+    return f"{where}: +{plus} -{minus} lines, first line {first[0]}: {first[1][:60]}"
 
 
 def insertion_point(src: str, address: int, addresses: dict[str, int]) -> int:
@@ -325,74 +477,133 @@ def run(cfg: Config, args: argparse.Namespace) -> int:
     for line in attempts.summary(memo):
         print(line)
     variants = split_variants(Path(args.variants).read_text()) if args.variants else []
+    fname = Path(args.variants).name if args.variants else ""
+    vs: list[Variant] = []
+    for k, chunk in enumerate(variants, 1):
+        lab, chunk = variant_label(chunk)
+        v = Variant(k, lab or f"{fname}#{k}", chunk)
+        try:
+            v.text, v.note = merge_variant(src, args.function, chunk, span, locate)
+            v.summary = change_summary(src, v.text)
+        except MergeError as e:
+            v.error = str(e)
+            print(f"  {v.tag}: not merged: {e}")
+        vs.append(v)
+    mark_duplicates(vs, src)
+    for v in vs:
+        if v.same_as:
+            print(f"  {v.tag}: same text as {v.same_as}: collapsed, not compiled")
     if args.replace or args.atoms or args.grid or args.oracle:
         from .tryatoms import run_atoms
-        return run_atoms(cfg, args, unit, src, span, [variant_text(src, args.function, v, span, locate) for v in variants])
+        return run_atoms(cfg, args, unit, src, span, [v for v in vs if v.text is not None and not v.same_as])
     if not variants:
         print(f"error: no variants in {args.variants} (separate them with lines `{SEPARATOR}`)")
         return USAGE
+    live = [v for v in vs if v.text is not None and not v.same_as]
+    if not live:
+        print("error: no variant could be merged into the unit")
+        return USAGE
     work = cfg.root / "build" / "dk" / "try-variants"
-    texts = [src] + [variant_text(src, args.function, v, span, locate) for v in variants]
+    texts = [src] + [v.text for v in live]
 
     shown: list[str] = []
 
-    def one(k: int):
-        obj, err = compile_variant(cfg, unit, texts[k], work / f"v{k}")
+    def one(i: int):
+        obj, err = compile_variant(cfg, unit, texts[i], work / f"v{i}")
         try:
             if obj is None:
-                return None, compile_errors(err)
-            if k == args.show:
+                return None, compile_errors(err), ""
+            if i and live[i - 1].k == args.show:
                 shown.extend(diff_rows(cfg, unit, obj, args.function))
-            return score(cfg, unit["name"], cfg.root / unit["target_path"], obj), []
+            from .tryatoms import code_of
+            return score(cfg, unit["name"], cfg.root / unit["target_path"], obj), [], code_of(obj, args.function)
         except MatchError as e:
-            return None, [str(e)]
+            return None, [str(e)], ""
         finally:
-            shutil.rmtree(work / f"v{k}", ignore_errors=True)
+            shutil.rmtree(work / f"v{i}", ignore_errors=True)
 
     with ThreadPoolExecutor(max_workers=resolve(args.jobs, cfg)) as pool:
         results = list(pool.map(one, range(len(texts))))
-    base, _ = results[0]
+    base, _, base_code = results[0]
     if base is None:
         print("error: the unit's current source does not compile")
         return BUILD_ERROR
     before = {f.name: f.percent for f in base.functions}
-    print(f"{args.function}: now {before.get(args.function, 0.0):.2f}%" + ("" if span[0] != span[1] else " (not written)"))
+    now = before.get(args.function, 0.0)
+    print(f"{args.function}: now {now:.2f}%" + ("" if span[0] != span[1] else " (not written)"))
     best = None
     earlier, rows = attempts.seen(memo), []
-    for k, (s, err) in enumerate(results[1:], 1):
-        first = label(src[span[0]:span[1]], variants[k - 1]) if span[0] != span[1] else f"variant {k}"
-        key = attempt_key(texts[k], args.function)
+    codes: dict[str, str] = {base_code: "the current source"} if base_code else {}
+    for v, (s, err, code) in zip(live, results[1:]):
+        key = attempt_key(v.text, args.function, src)
         again = f"   [{attempts.tried(earlier[key])}]" if key in earlier else ""
+        note = f"  ({v.note})" if v.note else ""
         if s is None:
-            print(f"  variant {k}: does not compile: {' / '.join(x.strip() for x in err)[:300]}{again}")
-            rows.append({"key": key, "percent": None, "what": first})
+            print(f"  {v.tag}: does not compile: {' / '.join(x.strip() for x in err)[:300]}   | {v.summary}{again}")
+            rows.append({"key": key, "percent": None, "what": v.summary})
             continue
         got = {f.name: f.percent for f in s.functions}
         pct = got.get(args.function, 0.0)
         worse = [n for n, p in before.items() if n != args.function and got.get(n, -1.0) < p]
-        print(f"  variant {k}: {pct:6.2f}%" + (f"  (worse: {', '.join(worse[:4])})" if worse else "") + f"   {first}{again}")
-        rows.append({"key": key, "percent": pct, "what": first})
+        same = f"  [same code as {codes[code]}]" if code and code in codes else ""
+        if code:
+            codes.setdefault(code, v.tag)
+        print(f"  {v.tag}: {pct:6.2f}%" + (f"  (worse: {', '.join(worse[:4])})" if worse else "")
+              + f"   | {v.summary}{note}{same}{again}")
+        rows.append({"key": key, "percent": pct, "what": v.summary})
         if not worse and (best is None or pct > best[1]):
-            best = (k, pct)
+            best = (v, pct)
     attempts.record(cfg.root, args.function, "try", rows, before.get(args.function))
     from ...core.usage import note
     note(unit=unit["name"], function=args.function, variants=len(variants),
-         score_before=round(before.get(args.function, 0.0), 2), score_after=round(best[1], 2) if best else None,
-         compiled=sum(1 for s, _ in results[1:] if s is not None))
+         score_before=round(now, 2), score_after=round(best[1], 2) if best else None,
+         compiled=sum(1 for s, _, _ in results[1:] if s is not None))
     if shown:
         print(f"variant {args.show}, target vs ours:")
         print(clip_rows(shown, args.show_rows))
     if best is None:
+        print("  best: none (every variant failed to compile or made another function worse)")
         return MISMATCH
-    k, pct = best
+    v, pct = best
+    print(f"  best: {v.tag} at {pct:.2f}% (now {now:.2f}%): highest % with no other function worse; "
+          + ("exact" if pct == 100.0 else "better than now" if pct > now else "no better than now"))
     if args.apply:
         if pct == 100.0:
-            source.write_text(texts[k])
-            print(f"  applied variant {k} to {cfg.rel(source)}")
+            source.write_text(v.text)
+            print(f"  applied {v.tag} to {cfg.rel(source)}")
             hint(f"check {args.unit} --function {args.function} --private")
             return OK
-        print(f"  not applied: the best variant ({k}) is {pct:.2f}%")
+        print(f"  not applied: the best variant ({v.tag}) is {pct:.2f}%")
     return OK if pct == 100.0 else MISMATCH
+
+
+@dataclass
+class Variant:
+    """One variant from the file: its number, its label (`// label:` or FILE#k) and the unit text it makes."""
+    k: int
+    name: str
+    chunk: str
+    text: str | None = None
+    note: str = ""                  # how it was merged (helpers replaced, the function kept)
+    summary: str = ""               # change_summary against the current source
+    error: str = ""
+    same_as: str = ""               # an earlier variant with the same unit text (collapsed, not compiled)
+
+    @property
+    def tag(self) -> str:
+        return f"v{self.k} [{self.name}]"
+
+
+def mark_duplicates(vs: list[Variant], src: str) -> None:
+    """Variants whose unit text equals an earlier one's (or the current source) are collapsed onto it."""
+    first: dict[str, str] = {src: "the current source"}
+    for v in vs:
+        if v.text is None:
+            continue
+        if v.text in first:
+            v.same_as = first[v.text]
+        else:
+            first[v.text] = v.tag
 
 
 def _configure(p: argparse.ArgumentParser) -> None:

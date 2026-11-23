@@ -50,6 +50,11 @@ def records_for(cfg: Config, unit: dict, text: str, symbol: str | None, work: Pa
     return (doc, obj), ""
 
 
+SECOND_PASS = ("when every register matches and no statement order explains the rows: the target scheduled this "
+               "block a second time, after colouring (an instruction in it was deleted). Give the loop beside these "
+               "rows its own counter variable; `dk coach` lists the next candidates")
+
+
 def render(rep: list[dict]) -> list[str]:
     out = []
     for r in rep:
@@ -60,6 +65,8 @@ def render(rep: list[dict]) -> list[str]:
             continue
         if st in ("unmapped", "same order"):
             out.append(head + ("no scheduler record lines up with these rows" if st == "unmapped" else "same order"))
+            if st == "unmapped":
+                out.append("    " + SECOND_PASS)
             continue
         out.append(head + f"{r['pass']}-colouring pass, block {r['block']}")
         for t, o in zip(r["target"], r["ours"]):

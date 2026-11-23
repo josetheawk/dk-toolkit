@@ -111,6 +111,8 @@ class Options:
     pick_turns: int = 0             # --pick-turns: single-compile turns the picker gets (part of --budget)
     pick_log: str = ""              # --pick-log: append one JSON line per turn
     pick_budget: int = 0            # --pick-budget: most compiles of the picker's turns (0: only --budget caps them)
+    max_seconds: int = 0            # --max-seconds: wall-clock cap of one function's search (0: none); once it
+                                    # passes, evaluate_all compiles nothing more and the search ends with its best
 
 
 def baseline_options(budget: int = 600, jobs: int = 0) -> Options:
@@ -170,6 +172,8 @@ class Closer:
         self.batched = 0                          # candidates the batch answered without a compile of their own
         self.keep_rows = False                    # keep the target | ours rows on each Eval (llm-agent)
         self.diag = None                          # --moves directed: regdirect.Diagnosis of the start
+        self.deadline = time.monotonic() + opts.max_seconds if opts.max_seconds and opts.max_seconds > 0 else None
+        self.timed_out = False                    # the time cap passed: candidates since then were not compiled
         if opts.moves in ORACLE_MODES:
             from . import oracle
             self.oracle_cmd = oracle.runner(cfg)
@@ -230,8 +234,14 @@ class Closer:
 
     def evaluate_all(self, texts: list[str]) -> list[Eval | None]:
         jobs = resolve(self.opts.jobs, self.cfg)
+
+        def one(text: str, slot: int):
+            if self.deadline is not None and time.monotonic() > self.deadline:
+                self.timed_out = True              # the cap: no new compile starts (running ones finish)
+                return None
+            return self.evaluate(text, slot)
         with ThreadPoolExecutor(max_workers=jobs) as pool:
-            return list(pool.map(self.evaluate, texts, range(len(texts))))
+            return list(pool.map(one, texts, range(len(texts))))
 
     def device_free(self, start: str, r, res) -> bool:
         """Is this search state free of the devices that need no compile to see (judge.screen: a call routed
@@ -551,6 +561,10 @@ class Closer:
                 if picked is not start:
                     best, beam = picked, [picked, start]
             for depth in range(1, self.opts.depth + 1):
+                if self.timed_out:
+                    self.log(f"  time cap ({self.opts.max_seconds} s) reached after {res.compiles} compiles: "
+                             f"stopping with the best so far (--max-seconds N to change it, 0 = none)")
+                    break
                 cands = []
                 for parent in beam:
                     for rule, label, new in self.proposals(parent, seen):
@@ -1278,7 +1292,7 @@ def close_one(cfg: Config, unit: dict, symbol: str, opts: Options, apply: bool, 
     res = closer.run()
     if res.text is not None and not res.error and (res.exact or res.best > res.start):
         from .trycmd import attempt_key
-        attempts.record(cfg.root, symbol, "close", [{"key": attempt_key(res.text, symbol), "percent": 100.0 if res.exact else res.best,
+        attempts.record(cfg.root, symbol, "close", [{"key": attempt_key(res.text, symbol, start_text), "percent": 100.0 if res.exact else res.best,
                                                       "what": " + ".join(res.labels)}], res.start)
     moved = changed_since(watched)
     if moved:
@@ -1604,6 +1618,9 @@ def run(cfg: Config, args: argparse.Namespace) -> int:
     if args.baseline:
         opts = baseline_options(args.budget, args.jobs)
         opts.memo = not args.fresh
+    single = bool(args.function) and not (args.near or args.fixes or args.queue)
+    cap = getattr(args, "max_seconds", None)               # one function by hand is capped by default; the sweeps
+    opts.max_seconds = (900 if single else 0) if cap is None else max(0, cap)   # and replays only when asked
     if args.picker:
         from .llmpick import picker_for
         try:
@@ -1736,6 +1753,9 @@ def _configure(p: argparse.ArgumentParser) -> None:
     p.add_argument("--width", type=int, default=4, help="beam width (default 4)")
     p.add_argument("--depth", type=int, default=4, help="most rewrites stacked on one source (default 4)")
     p.add_argument("--budget", type=int, default=600, help="most compiles per function (default 600)")
+    p.add_argument("--max-seconds", type=int, default=None, help="wall-clock cap per function: once it passes no "
+                   "new compile starts and the search ends with its best (default 900 for one function, none for "
+                   "--near/--fixes/--queue; 0 = none)")
     p.add_argument("--jobs", type=int, default=0, help="parallel compiles (default: dk.toml [platform] jobs, DK_JOBS, "
                                                        "else the cores the machine leaves idle)")
     p.add_argument("--trace", default="", metavar="JSONL", help="append an exact result's verified trajectory (start, each "

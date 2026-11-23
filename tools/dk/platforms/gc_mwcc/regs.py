@@ -1514,7 +1514,10 @@ def _configure(p: argparse.ArgumentParser) -> None:
                         "build/dk/regs/truth.json and truth.md. Takes the unit alone (`--truth UNIT`) or --all")
     p.add_argument("--unit", dest="truth_unit", help="with --truth: one unit (same as giving it first)")
     p.add_argument("--all", action="store_true", help="with --truth: every unit that has a source")
-    p.add_argument("--jobs", type=int, default=0, help="with --truth (at most 4) or --try: parallel compiles (default the idle cores)")
+    p.add_argument("--jobs", type=int, default=0, help="with --truth (at most 4), --try or --write: parallel compiles "
+                   "(default: dk.toml [platform] jobs, DK_JOBS, else the idle cores; --write at most 2 unless set)")
+    p.add_argument("--max-seconds", type=int, default=300, help="with --write: wall-clock cap; once it passes no new "
+                   "compile starts and the best so far is reported (default 300; 0 = none)")
     p.add_argument("--sample", type=int, default=0, help="with --truth --all: a seeded sample of N units spread over the tree")
     p.add_argument("--seed", type=int, default=1, help="with --truth --sample: the seed")
     p.add_argument("--explain", action="store_true",

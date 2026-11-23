@@ -66,6 +66,10 @@ def _subcommand(p: argparse.ArgumentParser, rest: list[str]) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    try:                                # a run cut off by `timeout` or a closed pipe keeps what it printed so far
+        sys.stdout.reconfigure(line_buffering=True)
+    except (AttributeError, ValueError):
+        pass
     try:
         cfg = load()
     except ConfigError as e:

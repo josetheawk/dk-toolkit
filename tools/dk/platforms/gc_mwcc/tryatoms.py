@@ -73,6 +73,8 @@ class Row:
     sat: int = 0
     key: tuple = ()
     code: str = ""                    # hash of the function's code and relocations (same code: same verdict)
+    name: str = ""                    # a variant from the file: `vK [label]` (atom rows: "")
+    note: str = ""                    # a variant: what it changed (trycmd.change_summary)
 
 
 def parse_atoms(text: str) -> list[Atom]:
@@ -161,8 +163,30 @@ def rule_text(r: dict) -> str:
     return f"{r['cls']}: {v(r['before'])} before {v(r['after'])}"
 
 
-def describe(row: Row, atoms: list[Atom]) -> str:
-    return " + ".join(atoms[k].name(k) for k in row.atoms) if row.atoms else "(variant)"
+def describe(row: Row, atoms: list[Atom], long: bool = False) -> str:
+    if row.atoms:
+        return " + ".join(atoms[k].name(k) for k in row.atoms)
+    if row.name:
+        return f"{row.name}: {row.note}" if long and row.note else row.name
+    return "(variant)"
+
+
+def key_words(r: Row, oracle: bool) -> str:
+    """A row's ranking key in words: shape rows, rules left, wrong values, % (oracle); else %, worse functions."""
+    if oracle and r.e is not None and r.key and len(r.key) > 3:
+        return (f"shape {r.key[1]}, rules left {len(r.rules_left)}, sat {-r.key[2]}, wrong {r.key[3]}, "
+                f"{r.percent:.2f}%")
+    return f"{r.percent:.2f}%" + (f", worse: {', '.join(r.worse[:3])}" if r.worse else "")
+
+
+def best_line(best: Row, base: Row, atoms: list[Atom], oracle: bool) -> str:
+    """Which variant is best and why: its key against the current source's."""
+    order = ("exact, then fewest shape rows, then most rules satisfied, then fewest wrong values, then %"
+             if oracle else "exact, then nothing else worse, then %")
+    verdict = ("exact" if best.percent == 100.0 else "better than now" if best.key < base.key
+               else "no better than now")
+    return (f"  best: {describe(best, atoms)} ({key_words(best, oracle)}; now {key_words(base, oracle)}): "
+            f"{verdict}; ranked by {order}")
 
 
 # ---- scoring -------------------------------------------------------------------------------------
@@ -313,7 +337,8 @@ def src_is_c(unit: dict) -> bool:
     return unit["metadata"]["source_path"].endswith(".c")
 
 
-def run_atoms(cfg, args, unit: dict, src: str, span: tuple[int, int], variant_texts: list[str]) -> int:
+def run_atoms(cfg, args, unit: dict, src: str, span: tuple[int, int], variants: list) -> int:
+    """`variants`: trycmd.Variant objects already merged into the unit (text set, duplicates left out)."""
     atoms: list[Atom] = [Atom(o, n) for o, n in (args.replace or [])]
     if args.atoms:
         try:
@@ -332,7 +357,7 @@ def run_atoms(cfg, args, unit: dict, src: str, span: tuple[int, int], variant_te
             places[k] = None
         else:
             usable.append(k)
-    if not usable and not variant_texts:
+    if not usable and not variants:
         print("error: no usable atom or variant")
         return USAGE
     scorer = Scorer(cfg, unit, args.function, src, args.oracle, args.jobs)
@@ -354,13 +379,18 @@ def run_atoms(cfg, args, unit: dict, src: str, span: tuple[int, int], variant_te
         rows: list[Row] = []
         skipped = 0
 
+        named = {src: "the current source"}
+
         def batch(cands: list[Row]) -> list[Row]:
             nonlocal skipped
             fresh = []
             for r in cands:
                 if r.text not in seen_text:
                     seen_text.add(r.text)
+                    named.setdefault(r.text, describe(r, atoms))
                     fresh.append(r)
+                elif r.name:
+                    print(f"  {r.name}: same text as {named.get(r.text, 'another variant')}: collapsed, not compiled")
             if args.grid and fresh:
                 fresh, n = batch_filter(cfg, unit, args.function, src, fresh, resolve(args.jobs, cfg), seen_code)
                 skipped += n
@@ -368,7 +398,8 @@ def run_atoms(cfg, args, unit: dict, src: str, span: tuple[int, int], variant_te
             rows.extend(scorer.score(fresh))
             return fresh
 
-        singles = [Row((), t) for t in variant_texts] + [Row((k,), compose(src, places, atoms, (k,))) for k in usable]
+        singles = [Row((), v.text, name=v.tag, note=v.summary + (f" ({v.note})" if v.note else ""))
+                   for v in variants] + [Row((k,), compose(src, places, atoms, (k,))) for k in usable]
         batch([r for r in singles if r.text is not None])
         if args.grid and len(usable) > 1:
             done = [r for r in rows if len(r.atoms) == 1 and not r.error]
@@ -388,8 +419,8 @@ def run_atoms(cfg, args, unit: dict, src: str, span: tuple[int, int], variant_te
         from ...core import attempts                    # shared with every worktree: nobody compiles these again blind
         from .trycmd import attempt_key
         attempts.record(cfg.root, args.function, "try", [
-            {"key": attempt_key(r.text, args.function), "percent": None if r.error else r.percent, "what": describe(r, atoms)}
-            for r in rows if r.atoms], base.percent)
+            {"key": attempt_key(r.text, args.function, src), "percent": None if r.error else r.percent, "what": describe(r, atoms)}
+            for r in rows if r.atoms or r.name], base.percent)
         if args.json:
             import json
             Path(args.json).write_text(json.dumps(to_json(rows, atoms, base), indent=1) + "\n")
@@ -398,6 +429,8 @@ def run_atoms(cfg, args, unit: dict, src: str, span: tuple[int, int], variant_te
         if args.grid and best is not None and best_single is not None and len(best.atoms) > 1 and best.key < best_single.key:
             print(f"  a combination beats every single edit: {describe(best, atoms)}")
         print(f"  {len(rows)} compiles" + (f", {skipped} skipped as repeated code" if skipped else ""))
+        if best is not None:
+            print(best_line(best, base, atoms, args.oracle))
         if getattr(args, "show", -1) >= 1 and ranked:
             from .trycmd import show_variant
             k = min(args.show, len(ranked))
@@ -451,15 +484,19 @@ def to_json(rows: list[Row], atoms: list[Atom], base: Row) -> dict:
 
 def report(rows: list[Row], ranked: list[Row], atoms: list[Atom], base: Row, oracle: bool, top: int) -> None:
     for r in [r for r in rows if r.error][:5]:
-        print(f"  {describe(r, atoms)}: {r.error}")
+        print(f"  {describe(r, atoms, long=True)}: {r.error}")
     print(f"  ranked by {'close v2 key (exact, shape rows, rules satisfied, wrong values, fuzzy)' if oracle else 'fuzzy %'}"
           + ("; + better, = same, - worse, R worse by that key but fewer values in the wrong register and no more rules"
              if oracle else "") + ":")
+    codes = {base.code: "the current source"} if base.code else {}
     for r in ranked[:top]:
         mark = "+" if r.key < base.key else ("=" if r.key[:-1] == base.key[:-1] else "-")
         if oracle and mark == "-" and register_better(r, base):
             mark = "R"
         worse = f"  (worse: {', '.join(r.worse[:3])})" if r.worse else ""
-        print(f"  {mark} {r.percent:6.2f}%{_verdict(r) if oracle else ''}{worse}   {describe(r, atoms)}")
+        same = f"  [same code as {codes[r.code]}]" if r.code and r.code in codes else ""
+        if r.code:
+            codes.setdefault(r.code, describe(r, atoms))
+        print(f"  {mark} {r.percent:6.2f}%{_verdict(r) if oracle else ''}{worse}   {describe(r, atoms, long=True)}{same}")
     if len(ranked) > top:
         print(f"    … {len(ranked) - top} more")
