@@ -139,6 +139,72 @@ class InvokeTest(unittest.TestCase):
             self.assertEqual((mine["cmd"], mine["sub"]), ("usage", "report"))
 
 
+class EveryRunLoggedTest(unittest.TestCase):
+    """One row per run, in the configured log, from main and from a dk worktree: ok, failing, usage-error,
+    -h and nested runs (the old code sent parse errors and -h to the default file, and a worktree whose own
+    dk.toml lacked [usage] wrote everything there)."""
+
+    def _project(self, tmp: Path, worktree_has_usage: bool):
+        main, wt = tmp / "repo", tmp / "repo/worktrees/a"
+        (main / ".git/worktrees/a").mkdir(parents=True)
+        (wt / ".git").parent.mkdir(parents=True)
+        (wt / ".git").write_text(f"gitdir: {main}/.git/worktrees/a\n")
+        cfg_main = make_project(main)
+        (main / "dk.toml").write_text((main / "dk.toml").read_text() + '\n[usage]\nlog = "../llm-data/dk-usage.jsonl"\n')
+        cfg_wt = make_project(wt)
+        if worktree_has_usage:
+            (wt / "dk.toml").write_text((main / "dk.toml").read_text())
+        return main, wt
+
+    def _scenario(self, root: Path, tmp: Path):
+        from tools.dk.core import config
+        log = tmp / "llm-data/dk-usage.jsonl"
+        decoy = tmp / "dk-usage.jsonl"
+        env = {k: v for k, v in os.environ.items() if k != "DK_USAGE_LOG"}
+        want = 0
+        real = tmp / "report.jsonl"
+        real.write_text(json.dumps(row("10T09:00", "close")) + "\n")
+        runs = [["usage", "report", "--log", str(real)],               # ok
+                ["usage", "report", "--log", str(tmp / "missing")],    # missing log file
+                ["usage", "--bogus"],                                  # argparse usage error
+                ["usage", "-h"],                                       # help exit 0
+                ["nosuchcommand"]]                                     # unknown command
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch("tools.dk.core.cli.load", lambda: config.load(root)), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            for argv in runs:
+                try:
+                    usage.invoke(cli.main, argv)
+                except SystemExit:
+                    pass
+                want += 1
+                self.assertEqual(len(log.read_text().splitlines()), want, argv)
+            def nested(argv):                                          # a command that runs dk again in process
+                usage.invoke(cli.main, ["usage", "report", "--log", str(real)])
+                return cli.main(["usage", "report", "--log", str(real)])
+            usage.invoke(nested, ["usage", "report", "--log", str(real)])
+        rows = [json.loads(l) for l in log.read_text().splitlines()]
+        self.assertFalse(decoy.exists())
+        return rows
+
+    def test_main_checkout(self):
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            main, _ = self._project(tmp, True)
+            rows = self._scenario(main, tmp)
+            self.assertEqual({r["worktree"] for r in rows}, {"main"})
+            self.assertEqual([r["exit"] for r in rows[:5]], [0, 0, 2, 0, 2])
+            self.assertEqual(len(rows), 7)       # five runs, then the nested pair (inner run + outer run)
+
+    def test_worktree_without_usage_table(self):
+        for has in (True, False):
+            with tempfile.TemporaryDirectory() as t:
+                tmp = Path(t)
+                _, wt = self._project(tmp, has)
+                rows = self._scenario(wt, tmp)
+                self.assertEqual({r["worktree"] for r in rows}, {"a"})
+                self.assertEqual(len(rows), 7)
+
+
 class ReportTest(unittest.TestCase):
     def setUp(self):
         self.a = usagecmd.analyze(sorted(SYNTHETIC, key=usagecmd._when), USAGE_SEARCH, USAGE_LANDING)

@@ -71,6 +71,7 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigError as e:
         cfg = None
         config_error = str(e)
+    usage.begin(cfg, "", "", None)      # before parsing: a usage error or -h is logged beside the configured log too
     cmds = _commands(cfg.platform if cfg else None)
 
     if not argv or argv[0] in ("-h", "--help", "help"):

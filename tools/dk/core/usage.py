@@ -62,6 +62,16 @@ def worktree_name(root: Path) -> str:
     return "main" if main_checkout(root).resolve() == root.resolve() else root.name
 
 
+def _main_conf(main: Path) -> str:
+    """The `[usage] log` of the main checkout's dk.toml ("" when absent or unreadable)."""
+    try:
+        import tomllib
+        with open(Path(main) / "dk.toml", "rb") as f:
+            return str(tomllib.load(f).get("usage", {}).get("log", ""))
+    except Exception:
+        return ""
+
+
 def log_path(cfg=None, root: Path | None = None) -> Path | None:
     """The log file, or None when logging is off."""
     env = os.environ.get("DK_USAGE_LOG")
@@ -70,6 +80,8 @@ def log_path(cfg=None, root: Path | None = None) -> Path | None:
     root = Path(cfg.root) if cfg is not None else Path(root or ".")
     main = main_checkout(root)
     conf = getattr(cfg, "usage_log", "") if cfg is not None else ""
+    if not conf and main.resolve() != root.resolve():
+        conf = _main_conf(main)          # a worktree's own dk.toml may predate (or lack) the [usage] table
     if conf:
         return None if conf.strip().lower() in OFF else (main / Path(conf).expanduser()).resolve()
     return main.parent / DEFAULT_NAME
