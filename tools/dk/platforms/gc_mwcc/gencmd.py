@@ -895,6 +895,9 @@ def run(cfg: Config, args: argparse.Namespace) -> int:
         rel = unit["metadata"]["source_path"].removeprefix(cfg.platform_options.get("src", "src") + "/")
         ranges = [(a, b) for u in ctx.splits if u.name == rel for sec, a, b in u.splits if sec == ".text"]
         names += [s.name for s in ctx.symbols if s.type == "function" and any(a <= s.address < b for a, b in ranges)]
+    if getattr(args, "only", None):                        # one function of the unit (the night's per-function merge)
+        keep = {n for n in args.only.split(",") if n}
+        names = [n for n in names if n in keep]
     if not names:
         print("error: give functions, --unit or --survey")
         return USAGE
@@ -1596,6 +1599,9 @@ def _harvest_wip(ctx: Context, args: argparse.Namespace, lo: int, hi: int) -> in
     for r in good:
         by_unit.setdefault(ctx.unit_of(r.address), []).append(r.name)
     ranked = sorted(by_unit.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+    if getattr(args, "json", None):                        # {unit: [function...]} for `dk night`'s gen stage
+        Path(args.json).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.json).write_text(json.dumps({u: sorted(f) for u, f in ranked}, indent=1) + "\n")
     print(f"dk gen harvest --wip: {sum(map(len, by_unit.values()))} of {len(names)} not-yet-exact functions "
           f"(<= {args.max_insns} instructions) in WIP units have exact drafts that compile under their own names, "
           f"in {len(ranked)} units"
@@ -1639,6 +1645,8 @@ def _configure(p: argparse.ArgumentParser) -> None:
                    help="the function as a CodeWarrior asm function (only for code the original wrote in assembly)")
     p.add_argument("--write", action="store_true",
                    help="with --unit: merge the exact drafts into one source (the unit's, while it is empty), each verified again")
+    p.add_argument("--only", metavar="FN,FN", help="with --unit: only these functions of the unit")
+    p.add_argument("--json", metavar="PATH", help="with --harvest --wip: also write {unit: [function]} here")
     p.add_argument("--into", metavar="PATH", help="with --write or --merge: write the merged source here instead")
     p.add_argument("--merge", action="store_true",
                    help="with --unit: insert the exact drafts of functions the unit's source lacks into it (by address), "

@@ -2825,6 +2825,17 @@ class Renderer:
         """A field's type: a pointer to the object loaded from it, else a pointer stored into
         it, else what its accesses say."""
         base = self.rep(base)
+        busy = self.__dict__.setdefault("_field_type_busy", set())
+        key = (base, offset)
+        if key in busy:                                    # a store of this field's own address: no further evidence
+            return self.l.nodes[base][offset]
+        busy.add(key)
+        try:
+            return self._field_type(base, offset)
+        finally:
+            busy.discard(key)
+
+    def _field_type(self, base, offset: int) -> str:
         fp = self.fnptr_type(Field(base, offset)) if any(c.fnptr is not None for c in self.l.calls) else None
         if fp:
             return fp

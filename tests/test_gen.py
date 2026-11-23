@@ -868,3 +868,21 @@ class StaticInitializerTest(unittest.TestCase):
             self.assertEqual((r.status, r.detail),
                              ("skipped", "a static initializer: define the unit's globals (calls a ctor (needs the class model))"))
             self.assertEqual(gencmd.solve(None, "fn_80001000", None).status, "unsupported")
+
+
+def test_field_type_survives_a_store_of_the_fields_own_address():
+    """A field that is stored its own address (p->f = &p->f) made field_type and ctype_of call each other forever
+    (RecursionError, which killed `gen --survey` above 32 instructions on MoH)."""
+    from types import SimpleNamespace as NS
+    from tools.dk.platforms.gc_mwcc import gen
+    R = gen.Renderer
+    p = gen.Param("r4")
+    store = gen.Store(gen.Field(p, 8), gen.AddrOf(gen.Field(p, 8)), "int", 1)
+    me = NS(l=NS(alias={}, nodes={p: {8: "int"}}, arrays={}, expected={}, stores=[store], init_stores=[], calls=[]),
+            n=NS(member=False), fnptr_type=lambda f: None, embedded_type=lambda *a: "x")
+    me.rep = lambda b: R.rep(me, b)
+    me.ctype_of = lambda e, *a: R.ctype_of(me, e)
+    me.field_type = lambda b, o: R.field_type(me, b, o)
+    me._field_type = lambda b, o: R._field_type(me, b, o)
+    assert R.field_type(me, p, 8) == "int*"
+    assert not me.__dict__.get("_field_type_busy")            # the guard is released afterwards
