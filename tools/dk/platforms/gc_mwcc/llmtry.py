@@ -63,7 +63,7 @@ def data_dir(cfg: Config) -> Path:
 
 
 DEFAULT_URL = "http://127.0.0.1:11434"
-DEFAULT_MODEL = "qwen3:14b"
+DEFAULT_MODEL = "qwen3-coder:30b"     # the one default: llm-grind, llm-agent and llm-gen take it from here
 
 RULES = """You are matching a decompilation: C/C++ that Metrowerks CodeWarrior for GameCube (mwcc,
 optimized) compiles to exactly the target's PowerPC instructions. Rules (a variant that breaks one
@@ -1273,6 +1273,8 @@ def run_one(cfg: Config, args: argparse.Namespace) -> int:
     except RuntimeError as e:
         print(f"error: {e}")
         return MISMATCH
+    if already_solved(start, getattr(args, "allow_solved", False), args.function):
+        return USAGE
     client = client_for(args)
     if not model_ready(client, st.model):
         return USAGE
@@ -1327,7 +1329,19 @@ def reach_for(cfg: Config, unit: dict, symbol: str):
     return lambda text: reach_report(cfg, unit, symbol, text, say=lambda _s: None)
 
 
+def already_solved(start: float, allow: bool, name: str, where: str = "the checkout's current source") -> bool:
+    """True (after saying why) when `name` is exact in `where` and --allow-solved was not given: the prompt
+    prefills the current definition, so the model would copy the answer and the run measures nothing."""
+    if start < 100.0 or allow:
+        return False
+    print(f"warning: {name} is already exact in {where}; the prompt starts from that definition, so the model "
+          f"would copy the answer. Run it in a checkout without the answer, or pass --allow-solved")
+    return True
+
+
 def _model_args(p: argparse.ArgumentParser, n: int = 8, rounds: int = 2, model: str = DEFAULT_MODEL) -> None:
+    p.add_argument("--allow-solved", action="store_true", help="run even where the function is already exact in the "
+                   "checkout's source (the prefilled definition then holds the answer: the result measures nothing)")
     p.add_argument("--model", default=model, help=f"Ollama model (default {model})")
     p.add_argument("--url", default=os.environ.get("DK_OLLAMA", DEFAULT_URL), help="Ollama server (DK_OLLAMA)")
     p.add_argument("--backend", choices=("ollama", "openai"), default="ollama", help="openai: llama.cpp's llama-server at --url (base GGUF + --lora checkpoints; --model lora=N or base)")
@@ -1495,7 +1509,7 @@ def freeze(cfg: Config, args: argparse.Namespace) -> int:
           f"from {doc['selection']['candidates']} candidates into {cfg.rel(out)}")
     for r in chosen:
         print(f"  {r['kind']:<9} {r['percent']:6.2f}%  0x{r['size']:<4X} {r['area']:<12} {r['unit']} {r['function']}")
-    hint("llm-bench run --model qwen3:14b")
+    hint(f"llm-bench run --model {DEFAULT_MODEL}")
     return OK
 
 
@@ -1662,6 +1676,7 @@ def bench_run(cfg: Config, args: argparse.Namespace) -> int:
         done_before = {json.loads(x).get("rid") or json.loads(x).get("function") for x in path.read_text().splitlines()
                        if '"kind": "function"' in x}
     until = _until(args.until)
+    solved: list[str] = []
     try:
         for i, r in enumerate(items):
             if r.get("rid", r["function"]) in done_before:
@@ -1680,6 +1695,10 @@ def bench_run(cfg: Config, args: argparse.Namespace) -> int:
                                                                examples=st.examples)
                 scorer = Scorer(cfg, unit, r["function"], src, span, locate)
                 start, rows = scorer.baseline()
+                if not heldout and not repair and already_solved(start, getattr(args, "allow_solved", False), r["function"],
+                                                                 "the source it starts from"):
+                    solved.append(r["function"])
+                    raise RuntimeError("already exact (--allow-solved runs it anyway)")
                 if heldout:                           # the answer is in the source: the model starts from nothing
                     if start != 100.0:
                         raise RuntimeError(f"not exact any more ({start:.2f}%)")
@@ -1703,8 +1722,11 @@ def bench_run(cfg: Config, args: argparse.Namespace) -> int:
     finally:
         fh.close()
     print(f"log {cfg.rel(path)}")
+    if solved:
+        print(f"warning: {len(solved)} function(s) skipped because the source already holds the answer: "
+              + ", ".join(solved[:6]) + (" ..." if len(solved) > 6 else "") + "; exit 2")
     hint(f"llm-bench report {cfg.rel(path)}")
-    return OK
+    return USAGE if solved else OK
 
 
 def _until(hhmm: str) -> float:

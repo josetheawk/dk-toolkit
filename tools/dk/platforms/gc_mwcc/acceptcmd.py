@@ -94,6 +94,65 @@ def dropped_lines(original: dict[str, int], linked: set[str], ours: dict[str, in
 
 
 def run(cfg: Config, args: argparse.Namespace) -> int:
+    if args.ready:
+        if args.target:
+            print("error: --ready takes no unit (it accepts every unit the ready list names)")
+            return USAGE
+        return accept_ready(cfg, args)
+    if not args.target:
+        print("error: give a unit (or several), or --ready")
+        return USAGE
+    return accept_many(cfg, args.target, args.no_commit, args.trailer)
+
+
+def accept_many(cfg: Config, targets: list[str], no_commit: bool = False, trailer: list[str] | None = None) -> int:
+    """Accept each unit in turn under one lock (each is still scored, linked and hash-checked on its own);
+    stop at the first one that fails and say which, and how many before it were accepted."""
+    from ...core.util import project_lock
+    done: list[str] = []
+    with project_lock(cfg.root):
+        for target in targets:
+            rc = accept_one(cfg, target, no_commit, trailer or [], quiet_hint=len(targets) > 1)
+            if rc != OK:
+                if len(targets) > 1:
+                    print(f"STOPPED at {target} (exit {rc}): {len(done)} of {len(targets)} accepted"
+                          + (f" ({', '.join(done)})" if done else "") + f"; {len(targets) - len(done) - 1} not tried")
+                return rc
+            done.append(target)
+    if len(targets) > 1:
+        print(f"accepted {len(done)} of {len(targets)} units")
+        hint("next", "status")
+    return OK
+
+
+def accept_ready(cfg: Config, args: argparse.Namespace) -> int:
+    """`accept --ready`: every unlinked unit whose last score is MATCH, in the ready list's order."""
+    from ...core.util import project_lock
+    from .matchcmds import ready_units
+    with project_lock(cfg.root):
+        rows = ready_units(cfg, refresh=True)
+        free = [r for r in rows if not r["edited_in"]]
+        for r in rows:
+            if r["edited_in"]:
+                print(f"skipped {r['source']}: edited in worktrees/{', worktrees/'.join(r['edited_in'])}")
+        if not free:
+            print("no ready unit (nothing unlinked scores MATCH)")
+            return OK
+        print(f"{len(free)} ready unit(s): " + ", ".join(r["source"].removeprefix("src/") for r in free))
+        return accept_many(cfg, [r["unit"] for r in free], args.no_commit, args.trailer)
+
+
+def link_probe(cfg: Config, target: str) -> int:
+    """`check --link`: do everything accept does (link the unit, build, compare the hash) and put it all back:
+    units.toml restored, nothing committed. OK when accept would link it."""
+    from ...core.util import project_lock
+    with project_lock(cfg.root):
+        return accept_one(cfg, target, True, [], probe=True)
+
+
+def accept_one(cfg: Config, target: str, no_commit: bool, trailer: list[str], probe: bool = False,
+               quiet_hint: bool = False) -> int:
+    args = argparse.Namespace(target=target, no_commit=no_commit, trailer=trailer)
     try:
         unit = resolve_unit(cfg, args.target)
     except MatchError as e:
@@ -153,8 +212,15 @@ def run(cfg: Config, args: argparse.Namespace) -> int:
                   "drops the whole object (.ctors entry included). If the TU before it has no initializer, it "
                   f"is that TU's tail (./dk unit propose {s.functions[0].name} prints the merged unit); "
                   "otherwise keep it with `#pragma force_active on` after the includes")
+        if probe:
+            print("LINK FAILS: accept would reject this unit")
         return _restore(cfg, units_path, original_units, "hash mismatch or build error after linking")
     note(matched_before=before, matched_after=after)
+    if probe:
+        print(f"LINK OK: {unit['name']} links and the hash matches (nothing kept; accept {args.target} does it)")
+        units_path.write_text(original_units)
+        _build(cfg)                                   # the shared outputs back to the unlinked state
+        return OK
     print(f"ACCEPTED: {unit['name']} linked, hash OK, matched functions {before} -> {after}")
 
     if args.no_commit:
@@ -168,7 +234,8 @@ def run(cfg: Config, args: argparse.Namespace) -> int:
     if not ok and detail.startswith("below the progress floor"):
         return _restore(cfg, units_path, original_units, detail)
     print(f"committed: Match {rel_source} ({detail})" if ok else f"note: not committed ({detail})")
-    hint("next", "status")
+    if not quiet_hint:
+        hint("next", "status")
     return OK
 
 
@@ -181,7 +248,10 @@ def _restore(cfg: Config, units_path: Path, original: str, reason: str) -> int:
 
 
 def _configure(p: argparse.ArgumentParser) -> None:
-    p.add_argument("target", help="unit (source path or name) or a function inside one")
+    p.add_argument("target", nargs="*", help="unit(s) (source path or name) or a function inside one; several are "
+                   "accepted in turn under one lock, stopping at the first that fails")
+    p.add_argument("--ready", action="store_true", help="accept every unlinked unit whose check is MATCH "
+                   "(the list `dk next --ready` prints), stopping at the first failure")
     p.add_argument("--no-commit", action="store_true", help="link and verify, but do not commit")
     p.add_argument("--trailer", action="append", default=[], help="commit trailer line, e.g. 'Co-Authored-By: ...'")
 

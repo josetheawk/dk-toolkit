@@ -72,6 +72,13 @@ def run_check(cfg: Config, args: argparse.Namespace) -> int:
         print("MATCH" if ok else f"MISMATCH ({f.percent:.2f}%)")
         return OK if ok else MISMATCH
     print("MATCH" if s.exact else f"MISMATCH (code {s.code_percent:.2f}%)")
+    if args.link and s.exact:
+        from .acceptcmd import link_probe
+        rc = link_probe(cfg, args.target)           # links it, compares the hash, puts everything back
+        if rc != OK:
+            return rc
+    elif args.link:
+        print("link: not tried (the unit is not MATCH)")
     if s.exact:
         hint(f"accept {args.target}")
     return OK if s.exact else MISMATCH
@@ -208,8 +215,7 @@ def link_queue(cfg: Config, limit: int = 1, sort: str = "points") -> list[dict]:
     sizes, else the blockers' rough cost), "cost": fewest blockers, cheapest first."""
     from ...core.progress import load_report
     from .nightcmd import register_order_only
-    units = [u for u in load_objdiff_units(cfg) if u.get("base_path") and not u["metadata"].get("complete")]
-    scores = score_units(cfg, units)
+    units, scores = unlinked_scores(cfg)
     report = load_report(cfg) or {}
     total = float((report.get("measures") or {}).get("total_code") or 0) or None
     regs_only = register_order_only(cfg)
@@ -233,6 +239,81 @@ def link_queue(cfg: Config, limit: int = 1, sort: str = "points") -> list[dict]:
                      "open_bytes": sum(f.size for f in open_fns),
                      "regs_only": bool(open_fns) and all((u["name"], f.name) in regs_only for f in open_fns)})
     return sort_link_rows(rows, sort)
+
+
+_SCORED: dict = {}
+
+
+def unlinked_scores(cfg: Config, refresh: bool = False) -> tuple[list[dict], dict]:
+    """(the unlinked units with an object, their scores): one scoring per process, shared by `next --link` and
+    the ready list."""
+    key = str(cfg.root)
+    if refresh or key not in _SCORED:
+        units = [u for u in load_objdiff_units(cfg) if u.get("base_path") and not u["metadata"].get("complete")]
+        _SCORED[key] = (units, score_units(cfg, units))
+    return _SCORED[key]
+
+
+READY_CACHE = Path("build") / "dk" / "ready.json"
+
+
+def ready_rows(units: list[dict], scores: dict, total: float | None = None, edited=lambda source: []) -> list[dict]:
+    """Unlinked units that score MATCH (every function exact, data and layout fine): `dk accept` links them.
+    Most linked points first."""
+    rows = []
+    for u in units:
+        s = scores.get(u["name"])
+        if s is None or u["metadata"].get("complete") or not s.exact:
+            continue
+        source = u["metadata"].get("source_path", "")
+        code = sum(f.size for f in s.functions)
+        rows.append({"unit": u["name"], "source": source, "code": code,
+                     "points": round(100.0 * code / total, 3) if total else None,
+                     "functions": len(s.functions), "edited_in": edited(source)})
+    return sorted(rows, key=lambda r: (-r["code"], r["unit"]))
+
+
+def ready_units(cfg: Config, refresh: bool = False) -> list[dict]:
+    """The ready list, scored now (shared build, no unit linked); also written to build/dk/ready.json for `dk status`."""
+    import json
+    import time
+    from ...core.progress import load_report
+    units, scores = unlinked_scores(cfg, refresh)
+    total = float(((load_report(cfg) or {}).get("measures") or {}).get("total_code") or 0) or None
+    rows = ready_rows(units, scores, total, lambda source: edited_elsewhere(cfg, source))
+    cache = cfg.root / READY_CACHE
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text(json.dumps({"made": time.time(), "units": rows}, indent=1) + "\n")
+    return rows
+
+
+def cached_ready(cfg: Config) -> list[dict] | None:
+    """The last ready list, minus units that were linked or whose source changed since it was made;
+    None when no list was ever made."""
+    import json
+    path = cfg.root / READY_CACHE
+    try:
+        doc = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    done = {u["name"] for u in load_objdiff_units(cfg) if u["metadata"].get("complete")}
+    out = []
+    for r in doc.get("units", []):
+        src = cfg.root / r.get("source", "")
+        if r["unit"] in done or not src.is_file() or src.stat().st_mtime > doc.get("made", 0):
+            continue
+        out.append(r)
+    return out
+
+
+def print_ready(rows: list[dict], cached: bool = False) -> None:
+    """The ready list, with the command that links it."""
+    print(f"{len(rows)} unit(s) score MATCH but are not linked" + (" (from the last `dk next --ready`)" if cached else "")
+          + ("; ./dk accept --ready links them" if rows else ""))
+    for r in rows:
+        busy = f"  [edited in worktrees/{', worktrees/'.join(r['edited_in'])}]" if r.get("edited_in") else ""
+        pts = f"{r['points']:.2f} pts, " if r.get("points") is not None else ""
+        print(f"  {r['source'] or r['unit']}  [{pts}{r['functions']} fn]{busy}")
 
 
 def sort_link_rows(rows: list[dict], sort: str = "points") -> list[dict]:
@@ -428,6 +509,9 @@ def _configure_check(p: argparse.ArgumentParser) -> None:
                    help="compile into a private directory, without the project lock (fast iteration; accept proves the real build)")
     p.add_argument("--all", action="store_true",
                    help="re-score every source unit; exit 1 if a linked unit is no longer exact, list WIP by code %%")
+    p.add_argument("--link", action="store_true",
+                   help="when the unit is MATCH, also link it as accept would and compare the hash, then put everything back "
+                        "(holds the project lock; commits nothing): reports a layout or hash failure before accept")
     p.add_argument("--near", action="store_true",
                    help="with --all: list WIP units at most 3 functions from exact, with what blocks each item")
     p.add_argument("--includers", metavar="HEADER",

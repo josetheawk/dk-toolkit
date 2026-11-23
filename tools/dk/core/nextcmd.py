@@ -88,12 +88,39 @@ def pool(open_functions: list[dict], span: str = "", least: str = "", exclude_fi
     return rows, (" (" + ", ".join(notes) + ")" if notes else "")
 
 
+def _ready_rows(cfg: Config, args: argparse.Namespace) -> list[dict] | None:
+    """Units that are not linked but score MATCH (None: this platform cannot tell)."""
+    from .. import platforms
+    fn = getattr(platforms.load(cfg.platform), "ready_units", None)
+    if fn is None:
+        print("error: this platform has no ready list")
+        return None
+    return fn(cfg)
+
+
+def run_ready(cfg: Config, args: argparse.Namespace) -> int:
+    """Unlinked units that score MATCH, scored now: `accept` links them."""
+    rows = _ready_rows(cfg, args)
+    if rows is None:
+        return USAGE
+    from .. import platforms
+    if args.json:
+        print(json.dumps(rows, indent=1))
+        return OK
+    platforms.load(cfg.platform).print_ready(rows)
+    hint("accept --ready" if rows else "next --link")
+    return OK
+
+
 def run_link(cfg: Config, args: argparse.Namespace) -> int:
     """Units one step from linking: each with what still blocks it, most linked points per open byte first (or --link-sort cost)."""
     from .. import platforms
     queue_ = getattr(platforms.load(cfg.platform), "link_queue", None)
     if queue_ is None:
         print("error: this platform has no link queue")
+        return USAGE
+    ready = _ready_rows(cfg, args)
+    if ready is None:
         return USAGE
     import inspect
     sort = getattr(args, "link_sort", "points")
@@ -106,6 +133,9 @@ def run_link(cfg: Config, args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(rows[:args.n], indent=1))
         return OK
+    if ready:
+        platforms.load(cfg.platform).print_ready(ready)
+        print()
     order = "most linked points per open byte first" if rows and "points" in rows[0] and sort != "cost" \
         else "cheapest to link first"
     print(f"{len(rows)} unit(s) with at most {args.open} open function(s), {order}"
@@ -120,7 +150,9 @@ def run_link(cfg: Config, args: argparse.Namespace) -> int:
         print(f"  {r['source'] or r['unit']}{size}{busy}")
         for b in r["blockers"]:
             print(f"      {b}")
-    if rows:
+    if ready:
+        hint("accept --ready")
+    elif rows:
         free = next((r for r in rows if not r["edited_in"] and not r["claimed"]), None)
         if free:
             hint(f"check {free['source'].removeprefix('src/')} --private", "accept <unit>")
@@ -128,6 +160,8 @@ def run_link(cfg: Config, args: argparse.Namespace) -> int:
 
 
 def run(cfg: Config, args: argparse.Namespace) -> int:
+    if getattr(args, "ready", False):
+        return run_ready(cfg, args)
     if getattr(args, "link", False):
         return run_link(cfg, args)
     report = load_report(cfg)
@@ -178,6 +212,8 @@ def _configure(p: argparse.ArgumentParser) -> None:
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.add_argument("--link", action="store_true", help="units one step from linking, each with what still blocks it "
                                                        "(open function, data, literal or emission order), cheapest first")
+    p.add_argument("--ready", action="store_true", help="only the units that are not linked but score MATCH (code, data "
+                   "and layout exact), scored now; `dk accept --ready` links them (--link lists them first too)")
     p.add_argument("--link-sort", choices=("points", "cost"), default="points", help="with --link: points = most "
                    "linked points per open byte first, units whose open functions are all register-order-only first "
                    "among equals (default); cost = fewest blockers, cheapest first")

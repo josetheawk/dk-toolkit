@@ -57,8 +57,9 @@ from pathlib import Path
 
 from ...core.command import MISMATCH, OK, USAGE, Command, hint
 from ...core.config import Config
+from . import llmtry
 
-DEFAULT_MODEL = "qwen3-coder:30b"
+DEFAULT_MODEL = llmtry.DEFAULT_MODEL
 DEFAULT_TURNS = 8
 DEFAULT_EXAMPLES = 3
 HISTORY = 4                 # the last k (edit, score) pairs in the state

@@ -1508,6 +1508,33 @@ def stretches(found: list[tuple[int, str]], declared: list[tuple[int, int]]) -> 
     return [(lo, hi, names) for (lo, hi), names in out.items()]
 
 
+def survivors(results: list[Result], writable) -> tuple[list[Result], list[Result]]:
+    """(drafts that compile under their own names and stay exact, the other exact ones). The others are mostly
+    template instances (offsetPtr<T>, vec<T>::reserve) that `gen --merge` can never keep, so they are not counted."""
+    good, flagged = [], []
+    for r in results:
+        if r.status == "exact":
+            (good if writable(r) else flagged).append(r)
+    return good, flagged
+
+
+def _exact_survivors(ctx: Context, names: list[str], args: argparse.Namespace) -> tuple[list[Result], list[Result]]:
+    """The exact drafts of `names`, split by survivors(): checked with the merge's own test (_writable)."""
+    results = solve_many(ctx, names, args.jobs)
+    if getattr(args, "all_drafts", False):
+        return [r for r in results if r.status == "exact"], []
+    root = ctx.cfg.root / "build" / "dk" / "gen"
+    root.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix=f"{os.getpid()}-h-", dir=root))
+    try:
+        exact = [r for r in results if r.status == "exact"]
+        with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+            ok = {r.name: w for r, w in zip(exact, pool.map(lambda r: _writable(ctx, r.name, r.standalone, work), exact))}
+        return survivors(results, lambda r: ok[r.name])
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def _harvest(ctx: Context, args: argparse.Namespace) -> int:
     """Undeclared stretches ranked by how many of their functions already have exact drafts:
     declaring that unit (unit propose / unit add) turns them into progress at once."""
@@ -1527,11 +1554,14 @@ def _harvest(ctx: Context, args: argparse.Namespace) -> int:
             n = len(gen.parse(entry.text))
         if n <= args.max_insns:
             names.append(name)
-    exact = [(ctx.by_name[r.name].address, r.name) for r in solve_many(ctx, names, args.jobs) if r.status == "exact"]
+    good, flagged = _exact_survivors(ctx, names, args)
+    exact = [(ctx.by_name[r.name].address, r.name) for r in good]
     declared = [(a, b) for u in ctx.splits for sec, a, b in u.splits if sec == ".text"]
     ranked = sorted(stretches(exact, declared), key=lambda t: (-len(t[2]), t[0]))
     print(f"dk gen harvest: {len(exact)} of {len(names)} undeclared functions (<= {args.max_insns} instructions) "
-          f"have exact drafts, in {len(ranked)} undeclared stretches")
+          f"have exact drafts that compile under their own names, in {len(ranked)} undeclared stretches"
+          + (f" ({len(flagged)} more exact drafts are not writable under their own names, mostly template instances: "
+             f"not counted; --all-drafts counts them)" if flagged else ""))
     for start, end, fns in ranked:
         span = f"0x{start:08X}-0x{end:08X}" if end else f"0x{start:08X}-"
         print(f"  {len(fns):4} exact  {span}  e.g. {fns[0]}")
@@ -1562,12 +1592,15 @@ def _harvest_wip(ctx: Context, args: argparse.Namespace, lo: int, hi: int) -> in
         if n <= args.max_insns:
             names.append(sym.name)
     by_unit: dict[str, list[str]] = {}
-    for r in solve_many(ctx, names, args.jobs):
-        if r.status == "exact":
-            by_unit.setdefault(ctx.unit_of(r.address), []).append(r.name)
+    good, flagged = _exact_survivors(ctx, names, args)
+    for r in good:
+        by_unit.setdefault(ctx.unit_of(r.address), []).append(r.name)
     ranked = sorted(by_unit.items(), key=lambda kv: (-len(kv[1]), kv[0]))
     print(f"dk gen harvest --wip: {sum(map(len, by_unit.values()))} of {len(names)} not-yet-exact functions "
-          f"(<= {args.max_insns} instructions) in WIP units have exact drafts, in {len(ranked)} units")
+          f"(<= {args.max_insns} instructions) in WIP units have exact drafts that compile under their own names, "
+          f"in {len(ranked)} units"
+          + (f" ({len(flagged)} more exact drafts are not writable under their own names, mostly template instances: "
+             f"not counted; --all-drafts counts them)" if flagged else ""))
     for unit, fns in ranked:
         print(f"  {len(fns):4} exact  {unit}  e.g. {fns[0]}")
     if ranked:
@@ -1589,6 +1622,8 @@ def _configure(p: argparse.ArgumentParser) -> None:
                    help="rank undeclared stretches by exact drafts (optionally only START END) to split first")
     p.add_argument("--wip", action="store_true",
                    help="with --harvest: WIP units ranked by exact drafts for their not-yet-exact functions")
+    p.add_argument("--all-drafts", action="store_true", help="with --harvest: count every exact draft, even ones that "
+                   "do not compile under their own names (template instances), as before")
     p.add_argument("--include-linked", action="store_true", help="survey linked units instead (self-test)")
     p.add_argument("--max-insns", type=int, default=MAX_INSNS, help="instruction limit (body, without the frame)")
     p.add_argument("--min-insns", type=int, default=0, help="survey: only functions at least this long")

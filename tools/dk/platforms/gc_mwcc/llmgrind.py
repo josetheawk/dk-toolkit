@@ -31,7 +31,7 @@ from ...core.config import Config
 from . import llmtry
 from .llmtry import data_dir
 
-DEFAULT_MODEL = "qwen3-coder:30b"
+DEFAULT_MODEL = llmtry.DEFAULT_MODEL
 BANDS = (0x40, 0x80, 0x100, 0x200, 0x400, 0x800)
 STATE = "grind-state.json"
 LABELS = "labels.jsonl"

@@ -1174,8 +1174,8 @@ def configure(sub) -> None:
     a.add_argument("--pick-only", action="store_true", help="write solved.json and stop")
     a.add_argument("--until", default="", help="HH:MM: start no new function after this time")
     a.add_argument("--resume", action="store_true", help="append to --run's log, skipping functions it finished")
-    from .llmtry import _model_args
-    _model_args(a, model="qwen3-coder:30b")
+    from .llmtry import DEFAULT_MODEL, _model_args
+    _model_args(a, model=DEFAULT_MODEL)
     m = sub.add_parser("mine", help="attempt logs (dataset attempts, llm-grind) -> repair records for functions exact today")
     common(m, 4)
     m.add_argument("logs", nargs="+", help="attempt logs (never held-out or benchmark runs: their functions are refused)")
@@ -1197,7 +1197,8 @@ def configure(sub) -> None:
     r.add_argument("--no-m2c", dest="m2c", action="store_false", help="no m2c draft in the prompt")
     t = sub.add_parser("backtrans", help="GPU: new functions over a unit's real declarations, labelled by the compiler")
     common(t)
-    t.add_argument("--model", default="qwen3-coder:30b", help="Ollama model (default qwen3-coder:30b)")
+    from .llmtry import DEFAULT_MODEL
+    t.add_argument("--model", default=DEFAULT_MODEL, help=f"Ollama model (default {DEFAULT_MODEL})")
     t.add_argument("--url", default="http://127.0.0.1:11434")
     t.add_argument("--n", type=int, default=2, help="functions per example (default 2)")
     t.add_argument("--per-unit", type=int, default=3, help="examples per unit (default 3)")
