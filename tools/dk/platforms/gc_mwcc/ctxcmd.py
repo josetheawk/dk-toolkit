@@ -83,13 +83,45 @@ def class_slots(cfg: Config, address: int) -> tuple[list[str], str | None]:
     return sorted(set(rows)), owners[0] if len(owners) == 1 else None
 
 
+def _owner_stem(cfg: Config, sym) -> str | None:
+    """The split unit (without extension) that holds this symbol's address."""
+    name = next((u.name for u in read_units(cfg.root / cfg.platform_options["splits"])
+                 if any(sec == sym.section and a <= sym.address < b for sec, a, b in u.splits)), None)
+    return name.rsplit(".", 1)[0] if name else None
+
+
+def check_unit_arg(cfg: Config, unit_query: str, sym) -> str | None:
+    """None when `unit_query` names the unit that holds `sym`; else the error to print."""
+    from .matching import MatchError, resolve_unit
+    try:
+        unit = resolve_unit(cfg, unit_query)
+    except MatchError as e:
+        return str(e)
+    owner = _owner_stem(cfg, sym)
+    if owner is not None and unit["name"].split("/", 1)[-1] != owner:
+        return f"{sym.name} is in {owner}, not in {unit['name']} (drop the unit argument, or use the right one)"
+    return None
+
+
 def run(cfg: Config, args: argparse.Namespace) -> int:
     opts = cfg.platform_options
+    if len(args.names) > 2:
+        print("error: usage: ./dk ctx [UNIT] FUNCTION")
+        return USAGE
+    args.function = args.names[-1]
     symbols = {s.name: s for s in read_symbols(cfg.root / opts["symbols"])}
     sym = symbols.get(args.function)
     if sym is None:
-        print(f"error: no symbol {args.function!r} in {opts['symbols']}")
+        near = sorted(n for n in symbols if args.function in n)[:5]
+        print(f"error: no symbol {args.function!r} in {opts['symbols']}"
+              + (f" (symbols containing it: {', '.join(near)})" if near else
+                 " (ctx takes the full mangled symbol name, e.g. GetPosition__7CBulletCFR8CVector3)"))
         return USAGE
+    if len(args.names) == 2:
+        problem = check_unit_arg(cfg, args.names[0], sym)
+        if problem:
+            print(f"error: {problem}")
+            return USAGE
     asm_dir = cfg.root / opts["asm"]
     if not asm_dir.is_dir():
         print(f"error: {opts['asm']} missing")
@@ -138,7 +170,8 @@ def run(cfg: Config, args: argparse.Namespace) -> int:
 
 
 def _configure(p: argparse.ArgumentParser) -> None:
-    p.add_argument("function", help="function symbol name (from symbols.txt)")
+    p.add_argument("names", nargs="+", metavar="[UNIT] FUNCTION",
+                   help="function symbol name (from symbols.txt), optionally after its unit (checked, then ignored)")
     p.add_argument("--no-m2c", action="store_true", help="skip the m2c draft")
 
 

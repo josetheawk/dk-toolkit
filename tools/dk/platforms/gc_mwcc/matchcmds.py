@@ -15,6 +15,19 @@ from .matching import (MatchError, UnitScore, compile_command, load_objdiff_unit
                        retarget, run_compile, score)
 
 
+def report_build_error(unit_name: str, stdout: str, stderr: str, code: int) -> int:
+    """Print what the build said (both streams) and end with one `error:` line, so the failure
+    is never silent and the usage log keeps a message."""
+    text = "\n".join(line for line in (stdout + "\n" + stderr).splitlines()
+                     if line.strip() and "Usage Warning" not in line)
+    print("BUILD ERROR:")
+    if text:
+        print(text[-3000:])
+    last = next((l.strip() for l in reversed(text.splitlines()) if l.strip()), "")
+    print(f"error: {unit_name} did not build (exit {code}): {last[:160] or 'no compiler output; re-run ./dk build'}")
+    return BUILD_ERROR
+
+
 def run_check(cfg: Config, args: argparse.Namespace) -> int:
     if args.includers:
         from . import includers
@@ -22,7 +35,8 @@ def run_check(cfg: Config, args: argparse.Namespace) -> int:
     if args.all:
         return run_check_all(cfg, args.near)
     if not args.target:
-        print("error: give a unit or function, or --all")
+        print("error: check needs a unit, its source file or a function (or --all); "
+              "e.g. ./dk check game/scene.cpp [--function SYMBOL] [--private]")
         return USAGE
     try:
         unit = resolve_unit(cfg, args.target)
@@ -38,9 +52,7 @@ def run_check(cfg: Config, args: argparse.Namespace) -> int:
     else:
         proc = fresh.build(cfg, [unit["base_path"]])
         if proc.returncode != 0:
-            print("BUILD ERROR:")
-            print("\n".join(line for line in proc.stdout.splitlines() if "Usage Warning" not in line)[-3000:])
-            return BUILD_ERROR
+            return report_build_error(unit["name"], proc.stdout, proc.stderr, proc.returncode)
         try:
             s = score(cfg, unit["name"], cfg.root / unit["target_path"], cfg.root / unit["base_path"])
         except MatchError as e:
@@ -60,7 +72,8 @@ def run_check(cfg: Config, args: argparse.Namespace) -> int:
         if f is not None:
             note(function=f.name, score=round(f.percent, 2))
         if f is None:
-            print(f"error: {args.function} not in {unit['name']}")
+            print(f"error: {args.function} not in {unit['name']} (it is not a function of this unit's "
+                  f"source or target; `./dk ctx {args.function}` names the unit that owns it)")
             return USAGE
         ok = f.percent == 100.0
         if proof is not None:
@@ -102,9 +115,7 @@ def _private_score(cfg: Config, unit: dict, function: str | None = None):
         ok, out = run_compile(cfg, retarget(command, work))
         objs = list(work.glob("*.o"))
         if not ok or not objs:
-            print("BUILD ERROR:")
-            print(out[-3000:])
-            return BUILD_ERROR
+            return report_build_error(unit["name"], out, "", 0 if ok else 1)
         try:
             s = score(cfg, unit["name"], cfg.root / unit["target_path"], objs[0])
             return s, (function_proof(cfg, unit, objs[0], function) if function else None)

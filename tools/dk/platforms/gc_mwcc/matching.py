@@ -63,18 +63,56 @@ def load_objdiff_units(cfg: Config) -> list[dict]:
     return json.loads(path.read_text())["units"]
 
 
+def _stem(path: str) -> str:
+    """`game/UIStudio.cpp` -> `game/UIStudio` (only a short alphabetic extension is dropped)."""
+    head, dot, ext = path.rpartition(".")
+    return head if dot and head and not head.endswith("/") and ext.isalpha() and len(ext) <= 4 else path
+
+
+def _unit_keys(u: dict) -> tuple[set[str], set[str]]:
+    """(exact spellings, extension-less spellings) of one unit: its name, the name without the
+    library prefix, and its source path with or without `src/`."""
+    src = u.get("metadata", {}).get("source_path", "").removeprefix("src/")
+    exact = {u["name"], u["name"].split("/", 1)[-1]} | ({src} if src else set())
+    return exact, {_stem(k) for k in exact}
+
+
+def find_units(units: list[dict], query: str) -> list[dict]:
+    """Every unit the query can name, from the most to the least specific spelling; the first
+    tier with a hit wins. Tiers: exact (unit name, name without library, source path with or
+    without `src/`), same without the file extension, then a path suffix on a `/` boundary
+    (so a bare `scene.cpp` or `game/scene` finds `Lib/game/scene`), case-insensitively last."""
+    q = query.strip().removeprefix("./").removeprefix("src/")
+    stem = _stem(q)
+    keyed = [(u, *_unit_keys(u)) for u in units]
+    for pick in (lambda e, x: q in e,
+                 lambda e, x: stem in x or q in x,
+                 lambda e, x: any(k.endswith("/" + stem) or k.endswith("/" + q) for k in e | x),
+                 lambda e, x: any(k.lower() == stem.lower() or k.lower().endswith("/" + stem.lower()) for k in e | x)):
+        hits = [u for u, e, x in keyed if pick(e, x)]
+        if hits:
+            exact_name = [u for u in hits if u["name"] == q]
+            return exact_name or hits
+    return []
+
+
 def resolve_unit(cfg: Config, query: str) -> dict:
-    """Find a source-backed objdiff unit by unit name, source path, or contained function."""
+    """Find a source-backed objdiff unit by unit name, source path (with or without `src/` and the
+    extension), a bare file name when unique, or a contained function. The one resolver behind
+    every command that takes a unit: an ambiguous name lists the candidates instead of guessing."""
     units = [u for u in load_objdiff_units(cfg) if u.get("base_path")]
-    q = query.removeprefix("src/")
-    for u in units:
-        src = u.get("metadata", {}).get("source_path", "").removeprefix("src/")
-        if q in (u["name"], u["name"].split("/", 1)[-1], src) or (src and src.rsplit(".", 1)[0] == q):
-            return u
+    hits = find_units(units, query)
+    if len(hits) == 1:
+        return hits[0]
+    if len(hits) > 1:
+        shown = "\n".join(f"  {u['name']}  ({u.get('metadata', {}).get('source_path', '?')})" for u in hits[:12])
+        raise MatchError(f"{query!r} is ambiguous: {len(hits)} units match; give one of:\n{shown}")
     symbols = {s.name: s for s in read_symbols(cfg.root / cfg.platform_options["symbols"])}
     sym = symbols.get(query)
     if sym is None:
-        raise MatchError(f"no unit or symbol named {query!r} (declare one with ./dk unit add)")
+        raise MatchError(f"no unit or symbol named {query!r}: give a unit name (`Lib/path/file`), its source path "
+                         f"(`path/file.cpp`, with or without src/), a unique file name, or a function symbol; "
+                         f"declare a new unit with ./dk unit add")
     for split_unit in read_units(cfg.root / cfg.platform_options["splits"]):
         if any(sec == sym.section and start <= sym.address < end for sec, start, end in split_unit.splits):
             stem = split_unit.name.rsplit(".", 1)[0]

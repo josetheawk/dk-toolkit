@@ -28,7 +28,7 @@ OFF = ("off", "0", "no", "false", "")
 DEFAULT_NAME = "dk-usage.jsonl"
 TEXT_OPTIONS = ("-m", "--message", "--note", "--trailer")   # their values are free text: only the length is kept
 MAX_ARG = 80
-FAILURE_LINE = re.compile(r"^\s*(error|REJECTED|REFUSED|BUILD ERROR|usage:|\./dk: error|note: not committed|MISMATCH)")
+FAILURE_LINE = re.compile(r"^\s*(error|REJECTED|REFUSED|REGRESSION|BUILD ERROR|usage:|\./dk: error|note: not committed|MISMATCH)")
 
 _state: dict[str, Any] = {}
 
