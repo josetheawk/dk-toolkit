@@ -173,7 +173,7 @@ class Closer:
         if opts.moves in ORACLE_MODES:
             from . import oracle
             self.oracle_cmd = oracle.runner(cfg)
-            self.temps = opts.moves in ("directed", "degree")
+            self.temps = opts.moves in DIRECTED_MODES
             if self.oracle_cmd is not None:
                 self.v2 = oracle.supports_solve(self.oracle_cmd, self.work / "probe")
 
@@ -311,9 +311,12 @@ class Closer:
         out: list[tuple[str, str, str]] = []
         if self.opts.moves == "mix" and self.opts.rules is None:
             return self.mixed(e, site, seen)
-        if self.opts.moves in ("directed", "degree"):
+        if self.opts.moves in DIRECTED_MODES:
             from . import regdirect
             found = []
+            if self.opts.moves == "tier-compute" and getattr(self, "tc", None):
+                from . import tiercompute          # the rewrites the flipped rules imply, first
+                found += tiercompute.candidates(site, self.tc, self.opts.per_state)
             if self.opts.moves == "degree" and self.analysis is not None:
                 from . import degmoves                  # the solver's degree levers first (H10, T69)
                 found += degmoves.candidates(site, self.analysis)
@@ -418,15 +421,20 @@ class Closer:
         """Ask the runner's solver for the minimal rules on the starting source; they direct and score the search."""
         from . import oracle
         if not self.v2 or start.record is None or start.values is None:
-            if self.opts.moves in ("directed", "degree"):
+            if self.opts.moves in DIRECTED_MODES:
                 from . import regdirect
                 self.diag = regdirect.Diagnosis("none")
                 self.log("  directed: no contract-v2 oracle record for the start: nothing to direct")
             return
         an = oracle.solve(self.oracle_cmd, start.record, start.values, self.work / "solve")
-        if self.opts.moves in ("directed", "degree"):
+        if self.opts.moves in DIRECTED_MODES:
             from . import regdirect
             self.diag = regdirect.diagnose(None if "error" in an else an, start.record, start.values)
+            if self.opts.moves == "tier-compute":
+                from . import tiercompute
+                self.tc = tiercompute.targets(start.text, self.diag.rules, None if "error" in an else an)
+                self.log(f"  tier-compute: helpers {sorted(self.tc.helpers)}, callees {self.tc.callees[:6]}"
+                         + (", degree model defers values: partition moves off" if self.tc.deferred else ""))
             for line in regdirect.render(self.diag):
                 self.log(line)
         if self.opts.moves == "degree" and "error" not in an:
@@ -1133,7 +1141,8 @@ def definition_text(text: str, symbol: str) -> str | None:
     return None
 
 
-ORACLE_MODES = ("oracle", "directed", "degree", "mix")   # every compile also runs under the oracle when it exists
+DIRECTED_MODES = ("directed", "degree", "tier-compute")   # tier-compute = directed + tiercompute.py first
+ORACLE_MODES = ("oracle", "directed", "degree", "tier-compute", "mix")   # every compile also runs under the oracle when it exists
 
 
 def deal(gens: dict[str, list[tuple[str, str, str]]], seen: set[str], explored: set[str], limit: int,
@@ -1586,7 +1595,7 @@ def run(cfg: Config, args: argparse.Namespace) -> int:
     opts = Options(width=args.width, depth=args.depth, budget=args.budget, jobs=args.jobs, skip=skip,
                    solver="rank-solver" not in skip, moves=args.moves, memo=not args.fresh, batch=args.batch,
                    trace=args.trace)
-    if args.moves in ("directed", "degree"):
+    if args.moves in DIRECTED_MODES:
         opts.width, opts.depth, opts.per_state = min(args.width, 3), min(args.depth, 3), 16
         if args.budget == 600:
             opts.budget = 150
@@ -1609,7 +1618,7 @@ def run(cfg: Config, args: argparse.Namespace) -> int:
             if not model_ready(opts.picker.client, opts.picker.model):
                 return USAGE
         opts.pick_turns, opts.pick_log, opts.pick_budget = args.pick_turns, args.pick_log, args.pick_budget
-    if args.moves in ("oracle", "directed", "degree"):         # mix runs without the oracle too (fuzzy % ranks)
+    if args.moves in ("oracle",) + DIRECTED_MODES:         # mix runs without the oracle too (fuzzy % ranks)
         from . import oracle
         if oracle.runner(cfg) is None:
             print(f"error: {oracle.UNAVAILABLE}")
@@ -1731,9 +1740,13 @@ def _configure(p: argparse.ArgumentParser) -> None:
                    "applied move with its compiled score, the judged final definition) to this file")
     p.add_argument("--card", default="", metavar="DIR", help="write DIR/CARD.md and DIR/SHA256SUMS for DIR/traces.jsonl "
                    "(records from --trace) and exit")
-    p.add_argument("--moves", choices=("table", "truth", "oracle", "directed", "degree", "source", "mix"),
+    p.add_argument("--moves", choices=("table", "truth", "oracle", "directed", "degree", "tier-compute", "source", "mix"),
                    default="table",
-                   help="mix (what `dk night` runs): one candidate from each generator in turn (oracle, source moves, "
+                   help="tier-compute: `directed` plus, first, the rewrites the flipped rules imply (tiercompute.py: "
+                        "an inline helper's local lifted to a named caller local passed in, a computed inline argument named, "
+                        "a guessed prototype retyped int/unsigned/long, a parameter reused for a local, a duplicate helper "
+                        "replaced by the real function). "
+                        "mix (what `dk night` runs): one candidate from each generator in turn (oracle, source moves, "
                         "rank solver, table) so none fills the per-state slots alone, states ranked with the oracle's key "
                         "when the oracle answers, else by fuzzy %%. source: at every beam state the source moves first (sourcemoves.py: copy-modify, ternary-into-if, "
                         "decl-list, expr-not-local, hoist-counter, inline-unwrap, inline-wrap, decl-slot-order, inline-depth, readback-global; near the "

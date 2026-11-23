@@ -1558,6 +1558,11 @@ def _configure(p: argparse.ArgumentParser) -> None:
                    help="with --write: also the shape moves for cross-tier and temp/temp rules (the oracle's diagnosis "
                         "rows and tiermoves.py: a helper written out or folded back into a call, a result local returned "
                         "at once, an address named once, a local written out at its uses)")
+    p.add_argument("--computed", action="store_true",
+                   help="with --write: `--shape` plus, first, the rewrites the flipped rules imply (tiercompute.py: lift a "
+                        "helper's local into the caller as a named local passed in, name a computed inline argument, retype a "
+                        "guessed prototype int/unsigned/long, reuse a parameter for a local, replace a duplicate helper); "
+                        "3 rounds, beam 4; also close's `--moves tier-compute`")
     p.add_argument("--rounds", type=int, default=2, help="with --write: climbing rounds (default 2)")
     p.add_argument("--verbose", action="store_true", help="with --write: each round's best candidates with their labels")
     p.add_argument("--out", help="with --write: when nothing is exact, write the best source here (a start for `close --source`)")

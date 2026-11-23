@@ -76,10 +76,11 @@ def rule_names(closer: Closer) -> frozenset:
 
 
 def write(cfg, unit: dict, symbol: str, text: str, jobs: int = 2, rounds: int = 2, limit: int = 160,
-          width: int = 2, say=print, shape: bool = False, verbose: int = 0) -> tuple[int, dict]:
+          width: int = 2, say=print, shape: bool = False, verbose: int = 0, computed: bool = False) -> tuple[int, dict]:
     """(exit code, result) for one function; result["text"] is the judged exact source when found. `shape`
     adds the shape moves for cross-tier and temp/temp rules (regdirect's rows, tiermoves.py)."""
-    closer = Closer(cfg, unit, symbol, Options(moves="directed" if shape else "oracle", jobs=jobs, per_state=limit),
+    shape = shape or computed           # computed = shape + tiercompute.py's rewrites first
+    closer = Closer(cfg, unit, symbol, Options(moves="tier-compute" if computed else "directed" if shape else "oracle", jobs=jobs, per_state=limit),
                     log=lambda s: None)
     out: dict = {"unit": unit["name"], "function": symbol, "compiles": 0}
     try:
@@ -166,8 +167,10 @@ def run(cfg, args: argparse.Namespace) -> int:
         return USAGE
     path = Path(args.source) if args.source else cfg.root / unit["metadata"]["source_path"]
     text = path.read_text()
-    code, res = write(cfg, unit, symbol, text, jobs=args.jobs or 2, rounds=args.rounds,
+    code, res = write(cfg, unit, symbol, text, jobs=args.jobs or 2, rounds=max(args.rounds, 3) if getattr(args, 'computed', False) else args.rounds,
                       limit=160 if args.limit == 40 else args.limit, shape=getattr(args, "shape", False),
+                      computed=getattr(args, "computed", False),
+                      width=4 if getattr(args, "computed", False) else 2,
                       verbose=8 if getattr(args, "verbose", False) else 0)
     from ...core.usage import note
     note(unit=unit["name"], function=symbol, score_before=res.get("start"), score_after=res.get("best"),
