@@ -169,6 +169,29 @@ class ReuseParamTest(unittest.TestCase):
         t.names = {"l"}
         self.assertEqual(run(src, t, "reuse-param"), [])
 
+    def test_local_ruled_below_a_parameter_becomes_an_earlier_dead_parameter(self):
+        # rule "param flag before local file": only an earlier parameter ranks below `flag`
+        src = ("extern void use(const char*);\nextern void fmt(char*, const char*);\n"
+               "void f(const char* name, int n, bool flag) {\n    char path[8];\n    fmt(path, name);\n"
+               "    char* file = path;\n    if (flag) {\n        use(file);\n    }\n}\n")
+        t = tc.Targets()
+        t.names = {"file", "flag"}
+        got = [g for g in run(src, t, "reuse-param")]
+        self.assertEqual(len(got), 1)
+        self.assertIn("name = path;", got[0][1])
+        self.assertIn("use(name);", got[0][1])
+        self.assertNotIn("char* file", got[0][1])
+
+    def test_parameter_read_later_or_declared_after_the_ruled_one_is_kept(self):
+        live = ("extern void use(const char*);\nvoid f(const char* name, bool flag) {\n    char path[8];\n"
+                "    char* file = path;\n    if (flag) {\n        use(file);\n    }\n    use(name);\n}\n")
+        after = ("extern void use(const char*);\nvoid f(bool flag, const char* name) {\n    char path[8];\n"
+                 "    char* file = path;\n    if (flag) {\n        use(file);\n    }\n}\n")
+        t = tc.Targets()
+        t.names = {"file", "flag"}
+        self.assertEqual(run(live, t, "reuse-param"), [])
+        self.assertEqual(run(after, t, "reuse-param"), [])
+
 
 class DupHelperTest(unittest.TestCase):
     def test_helper_equal_to_an_earlier_function_becomes_a_call_of_it(self):
@@ -188,6 +211,49 @@ class DupHelperTest(unittest.TestCase):
         t = tc.Targets()
         t.helpers = {"dbl": {"local"}}
         self.assertEqual(run(src, t, "dup-helper"), [])
+
+
+class CondAssignTest(unittest.TestCase):
+    def test_assignment_before_the_if_that_tests_it_moves_into_the_condition(self):
+        src = ("struct M { int v; };\nint f(M* m, int k) {\n    int v = m->v;\n    int n;\n"
+               "    if (v < 0) {\n        k = -k;\n    }\n    n = k >> 2;\n    if (n) {\n        v *= n;\n    }\n"
+               "    return v;\n}\n")
+        t = tc.Targets()
+        t.split = True                      # a rule named a propagation or lifetime-split temporary
+        got = run(src, t, "cond-assign")
+        self.assertEqual(len(got), 2)
+        decl = next(new for label, new in got if label.startswith("v "))
+        self.assertIn("int v;", decl)
+        self.assertIn("if ((v = m->v) < 0) {", decl)
+        stmt = next(new for label, new in got if label.startswith("n "))
+        self.assertIn("if ((n = k >> 2) != 0) {", stmt)
+        self.assertNotIn("n = k >> 2;", stmt)
+
+    def test_other_shapes_are_left_alone(self):
+        twice = ("int f(int k) {\n    int n;\n    n = k >> 2;\n    if (n > 1 && n < 9) {\n        k = n;\n    }\n"
+                 "    return k;\n}\n")
+        compound = ("int f(int k, int n) {\n    n += k;\n    if (n) {\n        k = n;\n    }\n    return k;\n}\n")
+        apart = ("int f(int k) {\n    int n = k >> 2;\n    k++;\n    if (n) {\n        k = n;\n    }\n    return k;\n}\n")
+        t = tc.Targets()
+        t.names = {"n"}
+        for src in (twice, compound, apart):
+            self.assertEqual(run(src, t, "cond-assign"), [])
+        # a wrongly coloured propagation temp turns the move on when the solver has no rule to give
+        from tools.dk.platforms.gc_mwcc.oracle import Value
+        rec = {"vregs": [{"index": 37, "origin": {"phase": "prop0"}}, {"index": 36}]}
+        wrong = Value(37, "gpr", "fe-temp", "@836", 3, "r3", "r5")
+        right = Value(37, "gpr", "fe-temp", "@836", 3, "r5", "r5")
+        self.assertTrue(tc.split_wrong(rec, [wrong]))
+        same_line = {"vregs": [{"index": 37, "origin": {"phase": "cse1", "line": 9, "first_line": 9}}]}
+        two_lines = {"vregs": [{"index": 37, "origin": {"phase": "cse1", "line": 9, "first_line": 4}}]}
+        self.assertTrue(tc.split_wrong(same_line, [wrong]))
+        self.assertFalse(tc.split_wrong(two_lines, [wrong]))
+        self.assertFalse(tc.split_wrong(rec, [right, Value(36, "gpr", "local", "v", 4, "r3", "r5")]))
+        unnamed = tc.Targets()              # rules that name neither the variable nor a split temporary
+        unnamed.names = {"k"}
+        plain = "int f(int k) {\n    int n = k >> 2;\n    if (n) {\n        k = n;\n    }\n    return k;\n}\n"
+        self.assertEqual(run(plain, unnamed, "cond-assign"), [])
+        self.assertEqual(len(run(plain, t, "cond-assign")), 1)
 
 
 class DealTest(unittest.TestCase):

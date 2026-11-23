@@ -433,6 +433,8 @@ class Closer:
             if self.opts.moves == "tier-compute":
                 from . import tiercompute
                 self.tc = tiercompute.targets(start.text, self.diag.rules, None if "error" in an else an)
+                if tiercompute.split_wrong(start.record, start.values):
+                    self.tc.split = True
                 self.log(f"  tier-compute: helpers {sorted(self.tc.helpers)}, callees {self.tc.callees[:6]}"
                          + (", degree model defers values: partition moves off" if self.tc.deferred else ""))
             for line in regdirect.render(self.diag):

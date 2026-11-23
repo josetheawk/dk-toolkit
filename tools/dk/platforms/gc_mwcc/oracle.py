@@ -296,8 +296,11 @@ def find_record(doc: dict, symbol: str, size: int | None, ordinal: int = 0) -> d
     same-name same-size functions (overloads), in object order."""
     name = oracle_name(symbol)
     hits = [f for f in doc.get("functions", []) if f.get("name") == name]
-    if size is not None:
-        hits = [f for f in hits if f.get("insns", 0) * 4 == size] or hits
+    if size is not None and hits:
+        # No same-size record (a constructor's record can be one instruction off the object's symbol): the
+        # nearest size, not the first of the name, or every constructor of a unit reads the first one's table.
+        near = min(abs(f.get("insns", 0) * 4 - size) for f in hits)
+        hits = [f for f in hits if abs(f.get("insns", 0) * 4 - size) == near]
     if not hits:
         return None
     return hits[min(ordinal, len(hits) - 1)]

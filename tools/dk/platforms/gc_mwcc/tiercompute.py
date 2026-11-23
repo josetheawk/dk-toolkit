@@ -48,9 +48,10 @@ class Targets:
         self.callees: list[str] = []                # called names on the lines of the rules' values
         self.names: set[str] = set()                # locals and parameters the rules name
         self.deferred = False                       # the degree model says simplify defers values
+        self.split = False                          # a rule names a propagation or lifetime-split temporary
 
     def __bool__(self):
-        return bool(self.helpers or self.callees or self.names)
+        return bool(self.helpers or self.callees or self.names or self.split)
 
 
 def _value_lines(v: dict) -> set[int]:
@@ -68,6 +69,8 @@ def targets(src: str, rules: list, analysis: dict | None = None) -> Targets:
             o = v.get("origin") or {}
             if o.get("phase") == "front" and o.get("inline"):
                 t.helpers.setdefault(o["inline"], set()).add(o.get("role") or "")
+            if o.get("phase") in ("prop0", "prop1", "late"):
+                t.split = True
             if v.get("name") and v.get("kind") in ("local", "param") and not v["name"].startswith("@"):
                 t.names.add(v["name"])
             seen |= _value_lines(v)
@@ -82,6 +85,22 @@ def targets(src: str, rules: list, analysis: dict | None = None) -> Targets:
         if isinstance(dg, dict) and dg.get("deferred"):
             t.deferred = True
     return t
+
+
+def split_wrong(record: dict | None, values: list | None) -> bool:
+    """A value in the wrong register is a propagation or lifetime-split temporary. The order solver gives no
+    rule when the interference itself must change ("not reachable"), so the rules cannot say it: one variable
+    in two registers, where the target has one, shows only here."""
+    by = {v.get("index"): v for v in (record or {}).get("vregs") or []}
+    for v in values or []:
+        o = (by.get(v.index) or {}).get("origin") or {}
+        if v.ok or not o:
+            continue
+        # a CSE temp made on the line of its own first occurrence is a variable's value read again (the test)
+        if o.get("phase") in ("prop0", "prop1", "late") or \
+                (o.get("phase") in ("cse0", "cse1") and o.get("line") and o.get("line") == o.get("first_line")):
+            return True
+    return False
 
 
 # ---- lift-local ----------------------------------------------------------------------------------------
@@ -384,6 +403,29 @@ def reuse_param(site: Site, tg: Targets):
                       if t.start >= s.end and t.kind == "id" and t.text == d.name
                       and not (toks[toks.index(t) - 1].text in (".", "->", "::") if toks.index(t) else False)]
             yield f"parameter {p.name} reused for {d.name}", edits
+    # A rule "parameter P before local L": parameters are numbered in declaration order below every local, and
+    # the lowest number is coloured last, so L ranks below P only as an earlier parameter. Reuse one that is
+    # dead at L's declaration and has L's type (const aside; the compiler refuses a wrong one).
+    bare = lambda t: re.sub(r"\bconst\b", "", t).replace(" ", "")
+    ruled = [k for k, p in enumerate(params) if p.name in tg.names]
+    for s in decls if ruled else ():
+        d = s.decl.declarators[0]
+        if d.name not in tg.names or d.init is None or d.init_kind != "=" or d.array:
+            continue
+        if sum(1 for x in cbody.statements(site.body) if x.decl is not None
+               for dd in x.decl.declarators if dd.name == d.name) != 1:
+            continue
+        lty = bare(src[s.decl.type_start:s.decl.type_end] + (d.ptr or ""))
+        for k, q in enumerate(params[:max(ruled)]):
+            if q.name in tg.names or q.name in cbody.names(d.init) or bare(q.decl[:q.name_at]) != lty:
+                continue
+            if any(t.start >= s.start and t.kind == "id" and t.text == q.name for t in toks):
+                continue
+            edits = [(s.start, s.end, f"{q.name} = {site.text(d.init)};")]
+            edits += [(t.start, t.end, q.name) for i, t in enumerate(toks)
+                      if t.start >= s.end and t.kind == "id" and t.text == d.name
+                      and not (i and toks[i - 1].text in (".", "->", "::"))]
+            yield f"earlier parameter {q.name} reused for {d.name}", edits
 
 
 # ---- dup-helper ----------------------------------------------------------------------------------------------
@@ -416,12 +458,71 @@ def dup_helper(site: Site, tg: Targets):
                 yield f"{hname} replaced by the real function {f.name}", edits
 
 
+# ---- cond-assign -----------------------------------------------------------------------------------------------
+
+COMPARE = ("==", "!=", "<", ">", "<=", ">=")
+
+
+def cond_assign(site: Site, tg: Targets):
+    """`x = e; if (x OP …)` -> `if ((x = e) OP …)`. A value assigned on its own line and tested on the next gets
+    a propagation temporary (or, when x is assigned again later, a lifetime-split one), coloured before every
+    named local; assigned inside the condition it stays one named value. Only the plain shapes: `x = e;` or a
+    one-name declaration with `=`, straight before an `if` (bare declarations may sit between) whose condition
+    starts with x (or is `!x`) and names x once. Tried when a rule names x or a propagation/split temporary."""
+    src = site.src
+    for blk in cbody.statements(site.body):
+        if blk.kind != "block":
+            continue
+        for k, a in enumerate(blk.kids):
+            j = k + 1                               # bare declarations between the two do not count
+            while j < len(blk.kids) and blk.kids[j].kind == "decl" and blk.kids[j].decl is not None and \
+                    all(d.init is None for d in blk.kids[j].decl.declarators):
+                j += 1
+            b = blk.kids[j] if j < len(blk.kids) else None
+            if b is None or b.kind != "if" or b.head is None:
+                continue
+            keep = None
+            if a.kind == "expr":
+                ta = cbody.tokens(src, a.start, a.end)
+                if len(ta) < 4 or ta[0].kind != "id" or ta[1].text != "=" or ta[-1].text != ";":
+                    continue
+                name, rhs = ta[0].text, src[ta[2].start:ta[-1].start].strip()
+            elif a.kind == "decl" and a.decl is not None and len(a.decl.declarators) == 1:
+                d = a.decl.declarators[0]
+                if d.init is None or d.init_kind != "=" or d.array or "&" in d.ptr:
+                    continue
+                name, rhs = d.name, site.text(d.init)
+                keep = src[a.decl.type_start:d.name_end].rstrip() + ";"
+            else:
+                continue
+            if not tg.split and name not in tg.names:
+                continue
+            th = cbody.tokens(src, b.head[0], b.head[1])
+            if sum(1 for t in th if t.kind == "id" and t.text == name) != 1:
+                continue
+            if len(th) == 1 and th[0].text == name:
+                head = f"({name} = {rhs}) != 0"
+            elif len(th) == 2 and th[0].text == "!" and th[1].text == name:
+                head = f"({name} = {rhs}) == 0"
+            elif len(th) > 2 and th[0].text == name and th[1].text in COMPARE:
+                head = f"({name} = {rhs}) " + src[th[1].start:b.head[1]].strip()
+            else:
+                continue
+            lo = src.rfind("\n", 0, a.start) + 1
+            if keep is None and src[lo:a.start].strip() == "":
+                first = (lo, src.find("\n", a.end) + 1 or a.end, "")      # the whole line of `x = e;`
+            else:
+                first = (a.start, a.end, keep or "")
+            yield f"{name} assigned inside the condition that tests it", [first, (b.head[0], b.head[1], head)]
+
+
 GENS = {
     "lift-local": lift_local,
     "name-arg": name_arg,
     "retype-proto": retype_proto,
     "reuse-param": reuse_param,
     "dup-helper": dup_helper,
+    "cond-assign": cond_assign,
 }
 
 

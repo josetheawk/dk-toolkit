@@ -77,6 +77,11 @@ class OracleTest(unittest.TestCase):
                                                       {"name": "__dt", "insns": 7}]}
         self.assertEqual(oracle.find_record(doc, "__dt__1AFv", 20, 1).get("k"), 2)
         self.assertEqual(oracle.find_record(doc, "__dt__1BFv", 28)["insns"], 7)
+        # no record of the symbol's size (a constructor's record can be one instruction off): the nearest one,
+        # not the first of the name
+        ctors = {"schema": oracle.SCHEMA, "functions": [{"name": "__ct", "insns": 21}, {"name": "__ct", "insns": 353}]}
+        self.assertEqual(oracle.find_record(ctors, "__ct__1CFv", 352 * 4)["insns"], 353)
+        self.assertEqual(oracle.find_record(ctors, "__ct__1DFv", 20 * 4)["insns"], 21)
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "v.json"
             p.write_text(json.dumps({"schema": "other"}))
