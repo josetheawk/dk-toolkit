@@ -74,6 +74,25 @@ class EditSplitsTest(SplitsTest):
         with self.assertRaises(ValueError):
             replace_split_unit(self.path, "zz.c", [(".text", 0x80409000, 0x80409004)])
 
+    def test_set_split_align(self):
+        from tools.dk.platforms.gc_mwcc.units import set_split_align
+        text = set_split_align(self.path.read_text(), "d.c", {".text": 32})
+        self.assertIn("d.c:\n\t.text       start:0x80403500 end:0x80403600 align:32\n", text)
+        again = set_split_align(text, "b.c", {".text": 32})        # replaced, not doubled
+        self.assertIn("end:0x80403300 align:32\n", again)
+        self.assertNotIn("align:16", again)
+        for bad in ({".bss": 32}, {".text": 24}):
+            with self.assertRaises(ValueError):
+                set_split_align(text, "b.c", bad)
+        with self.assertRaises(ValueError):
+            set_split_align(text, "zz.c", {".text": 32})
+
+    def test_replace_keeps_align_of_a_surviving_range(self):
+        text = replace_split_unit(self.path, "b.c", [(".text", 0x80403200, 0x80403300)])
+        self.assertIn("end:0x80403300 align:16\n", text)
+        text = replace_split_unit(self.path, "b.c", [(".text", 0x80403200, 0x80403280)])
+        self.assertNotIn("align:16", text)
+
     def test_replace_refuses_to_drop_a_section_silently(self):
         with_data = replace_split_unit(self.path, "b.c", [(".text", 0x80403200, 0x80403280), (".data", 0x80404000, 0x80404004)])
         self.path.write_text(with_data)

@@ -17,7 +17,7 @@ from .elf import Elf
 from .matching import MatchError, resolve_unit
 from .propose import DATA_SECTIONS, adjust_tu_bounds, ctor_slots, lone_initializer, propose, range_end, self_contained
 from .units import (add_object, add_split_unit, read_units_file, remove_object, remove_split_unit, set_flags,
-                    render_units_file, replace_split_unit)
+                    render_units_file, replace_split_unit, set_split_align)
 
 _SPLIT_ARG = re.compile(r"^(?P<section>\.?[\w$.]+):0x(?P<start>[0-9A-Fa-f]+)-0x(?P<end>[0-9A-Fa-f]+)$")
 
@@ -186,13 +186,23 @@ def run_set(cfg: Config, args: argparse.Namespace) -> int:
     try:
         splits = [parse_split(raw) for raw in args.split]
         splits_path, _, _ = paths(cfg)
-        text = replace_split_unit(splits_path, args.path, splits, tuple(args.drop))
+        aligns = {}
+        for raw in args.align:
+            sec, _, n = raw.rpartition(":")
+            if not sec or not n.isdigit():
+                raise ValueError(f"--align {raw!r} is not SECTION:N (e.g. .data:32)")
+            aligns[sec] = int(n)
+        if not splits and not aligns:
+            raise ValueError("give the complete split list, or --align SECTION:N")
+        text = replace_split_unit(splits_path, args.path, splits, tuple(args.drop)) if splits else splits_path.read_text()
+        if aligns:
+            text = set_split_align(text, args.path, aligns)
     except ValueError as e:
         print(f"error: {e}")
         return USAGE
     tx = Transaction()
     tx.write(splits_path, text)
-    done = f"{args.path}: splits replaced ({len(splits)})"
+    done = f"{args.path}: splits replaced ({len(splits)})" if splits else f"{args.path}: align set ({len(aligns)})"
     if args.rename:
         # One transaction: widening a linked unit over functions it defines under their real
         # names needs the renames and the new ranges together (either alone breaks the link).
@@ -501,7 +511,9 @@ def _configure(p: argparse.ArgumentParser) -> None:
     sub.add_parser("list", help="units with status and fuzzy match from the last report")
     st = sub.add_parser("set", help="replace a declared unit's splits (all of them) and prove the hash")
     st.add_argument("path", help="unit source path relative to src/")
-    st.add_argument("split", nargs="+", help="SECTION:0xSTART-0xEND (the complete new list)")
+    st.add_argument("split", nargs="*", help="SECTION:0xSTART-0xEND (the complete new list; omit with --align to keep the ranges)")
+    st.add_argument("--align", action="append", default=[], metavar="SECTION:N",
+                    help="set the split attribute align:N on that section of the unit (repeatable)")
     st.add_argument("--rename", nargs=2, action="append", metavar=("OLD", "NEW"), default=[],
                     help="rename a symbol in the same transaction (repeatable)")
     st.add_argument("--local", action="store_true", help="--rename names are scope:local (see dk rename --local)")

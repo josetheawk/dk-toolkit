@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import json
 import tomllib
 from dataclasses import dataclass, field
@@ -207,7 +208,37 @@ def replace_split_unit(path: Path, name: str, splits: list[tuple[str, int, int]]
     if block is None:
         raise ValueError(f"unit {name} not in {path.name}")
     i, j = block
-    lines[i + 1:j] = [_split_line(*sp) for sp in splits]
+    old = {}   # keep a surviving range's extra attributes (align:N ...)
+    for ln in lines[i + 1:j]:
+        m = _SPLIT_LINE.match(ln)
+        if m:
+            old[(m["sec"], int(m["start"], 16), int(m["end"], 16))] = m["rest"]
+    lines[i + 1:j] = [_split_line(*sp) + old.get(sp, "") for sp in splits]
+    return "\n".join(lines).rstrip("\n") + "\n"
+
+
+_SPLIT_LINE = re.compile(r"^\s+(?P<sec>\S+)\s+start:0x(?P<start>[0-9A-Fa-f]+)\s+end:0x(?P<end>[0-9A-Fa-f]+)(?P<rest>.*)$")
+
+
+def set_split_align(text: str, name: str, aligns: dict[str, int]) -> str:
+    """New splits.txt text with `align:N` set on each named section of unit `name`
+    (an existing align attribute is replaced; other attributes are kept)."""
+    lines = text.splitlines()
+    block = _unit_block(lines, name)
+    if block is None:
+        raise ValueError(f"unit {name} not in splits.txt")
+    i, j = block
+    left = dict(aligns)
+    for k in range(i + 1, j):
+        m = _SPLIT_LINE.match(lines[k])
+        if m and m["sec"] in left:
+            n = left.pop(m["sec"])
+            if n <= 0 or n & (n - 1):
+                raise ValueError(f"align {n} is not a power of two")
+            rest = re.sub(r"\s+align:\S+", "", m["rest"])
+            lines[k] = f"\t{m['sec']:<11} start:0x{m['start']} end:0x{m['end']}{rest} align:{n}"
+    if left:
+        raise ValueError(f"{name} has no section {', '.join(sorted(left))}")
     return "\n".join(lines).rstrip("\n") + "\n"
 
 
