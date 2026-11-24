@@ -216,6 +216,10 @@ def run(cfg, args: argparse.Namespace) -> int:
         print(f"error: {e}")
         return USAGE
     path = Path(args.source) if args.source else cfg.root / unit["metadata"]["source_path"]
+    from . import oracle
+    if oracle.runner(cfg) is None:
+        print(f"error: {oracle.unavailable(cfg)}")
+        return USAGE
     text = path.read_text()
     from .jobs import resolve
     code, res = None, {}

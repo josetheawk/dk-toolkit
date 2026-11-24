@@ -68,6 +68,34 @@ class OracleTest(unittest.TestCase):
             with mock.patch.dict(os.environ, {"DK_ORACLE": "true"}):     # the variable still overrides
                 self.assertEqual(oracle.runner(Cfg()), ["true"])
 
+    def test_absolute_and_tilde_paths_in_config(self):
+        with tempfile.TemporaryDirectory() as d:
+            top = Path(d)
+            (top / "run.py").write_text("")
+
+            class Cfg:
+                root = top / "proj"
+                platform_options = {"oracle": f"python3 {top}/run.py"}
+            with mock.patch.dict(os.environ, {"DK_ORACLE": "", "HOME": str(top)}):
+                self.assertEqual(oracle.runner(Cfg()), ["python3", str(top / "run.py")])
+                Cfg.platform_options = {"oracle": "python3 ~/run.py"}
+                self.assertEqual(oracle.runner(Cfg()), ["python3", str(top / "run.py")])
+
+    def test_unavailable_names_the_key_the_path_and_the_override(self):
+        class Cfg:
+            root = Path("/nonexistent/proj")
+            platform_options = {}
+        msg = oracle.unavailable(Cfg())
+        self.assertNotIn("\n", msg)
+        self.assertIn("[platform] oracle", msg)
+        self.assertIn("DK_ORACLE", msg)
+        Cfg.platform_options = {"oracle": "python3 /no/such/run.py"}
+        msg = oracle.unavailable(Cfg())
+        self.assertNotIn("\n", msg)
+        self.assertIn("/no/such/run.py", msg)
+        self.assertIn("[platform] oracle", msg)
+        self.assertIn("DK_ORACLE", msg)
+
     def test_wrap_runs_the_compile_under_the_runner(self):
         argv = oracle.wrap(["run"], Path("/t/v.json"), "fn_1__Fv")(["cc", "-c", "a.cpp"])
         self.assertEqual(argv, ["run", "/t/v.json", "--funcs", "fn_1", "--", "cc", "-c", "a.cpp"])

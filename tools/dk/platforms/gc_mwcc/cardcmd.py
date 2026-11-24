@@ -127,10 +127,10 @@ def card(cfg: Config, unit_name: str, symbol: str, rules: bool) -> tuple[list[st
 
 
 def run(cfg: Config, args: argparse.Namespace) -> int:
-    from .oracle import UNAVAILABLE, runner
+    from .oracle import runner, unavailable
     from .closecmd import read_pairs
     if runner(cfg) is None:
-        print(f"error: {UNAVAILABLE}")
+        print(f"error: {unavailable(cfg)}")
         return USAGE
     if args.functions:
         from .regs import unit_of_function

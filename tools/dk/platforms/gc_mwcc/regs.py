@@ -1077,7 +1077,7 @@ def run_explain(cfg: Config, args: argparse.Namespace) -> int:
     if args.oracle:
         from . import oracle
         if oracle.runner(cfg) is None:
-            print(f"error: {oracle.UNAVAILABLE}")
+            print(f"error: {oracle.unavailable(cfg)}")
             return USAGE
     closer = Closer(cfg, unit, args.function, Options(moves="oracle" if args.oracle else "table"))
     text = Path(args.source).read_text() if args.source else closer.source.read_text()
@@ -1204,7 +1204,7 @@ def run_reach(cfg: Config, args: argparse.Namespace, why: bool = False) -> int:
         print(f"error: {e}")
         return USAGE
     if oracle.runner(cfg) is None:
-        print(f"error: {oracle.UNAVAILABLE}")
+        print(f"error: {oracle.unavailable(cfg)}")
         return USAGE
     text = Path(args.source).read_text() if args.source else (cfg.root / unit["metadata"]["source_path"]).read_text()
     code, out = (why_temp_report(cfg, unit, symbol, text, all_rules=args.all) if why
@@ -1283,7 +1283,7 @@ def residue_report(cfg: Config, unit: dict, symbol: str, text: str, say=print) -
 def run_residue(cfg: Config, args: argparse.Namespace) -> int:
     from . import oracle
     if oracle.runner(cfg) is None:
-        print(f"error: {oracle.UNAVAILABLE}")
+        print(f"error: {oracle.unavailable(cfg)}")
         return USAGE
     if args.klass:
         return residue_census(cfg, args.klass, args.json)

@@ -74,6 +74,22 @@ def _from_config(raw: str, cfg) -> list[str]:
     return out
 
 
+def unavailable(cfg) -> str:
+    """One actionable line for a missing oracle: the dk.toml key, the path tried, and the DK_ORACLE override."""
+    raw = cfg.platform_options.get("oracle") if cfg is not None else None
+    if not raw:
+        return ("no compiler oracle: dk.toml [platform] oracle is not set (an absolute or ~ path, or one relative to "
+                "the project's parent, as a command `CMD OUT.json --funcs NAMES -- <compile argv>`); "
+                "DK_ORACLE overrides it")
+    try:
+        argv = _from_config(raw, cfg)
+        prog = argv[-1] if argv[0].startswith("python") and len(argv) > 1 else argv[0]
+    except (ValueError, IndexError):
+        prog = str(raw)
+    return (f"no compiler oracle: dk.toml [platform] oracle = {str(raw)!r} resolves to {prog}, which does not exist; "
+            f"fix the key (absolute, ~ or parent-relative path) or set DK_ORACLE")
+
+
 def runner(cfg) -> list[str] | None:
     """The oracle command (argv prefix), or None when none is configured or its program is missing. DK_ORACLE
     (as typed, relative to the current directory) overrides dk.toml `[platform] oracle`."""

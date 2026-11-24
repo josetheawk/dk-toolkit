@@ -1640,7 +1640,7 @@ def run(cfg: Config, args: argparse.Namespace) -> int:
     if args.moves in ("oracle",) + DIRECTED_MODES:         # mix runs without the oracle too (fuzzy % ranks)
         from . import oracle
         if oracle.runner(cfg) is None:
-            print(f"error: {oracle.UNAVAILABLE}")
+            print(f"error: {oracle.unavailable(cfg)}")
             return USAGE
     if args.card:
         return trace_card(Path(args.card))

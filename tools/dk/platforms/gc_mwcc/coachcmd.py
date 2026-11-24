@@ -107,11 +107,11 @@ def run_batch(cfg: Config, path: Path) -> int:
 
 def run(cfg: Config, args: argparse.Namespace) -> int:
     from .matching import MatchError, resolve_unit
-    from .oracle import UNAVAILABLE, runner
+    from .oracle import runner, unavailable
     from .regs import unit_of_function
     if args.batch:
         if runner(cfg) is None:
-            print(f"error: {UNAVAILABLE}")
+            print(f"error: {unavailable(cfg)}")
             return USAGE
         return run_batch(cfg, Path(args.batch))
     unit_q, symbol = (args.unit, args.function) if args.function else (None, args.unit)
@@ -119,7 +119,7 @@ def run(cfg: Config, args: argparse.Namespace) -> int:
         print("usage: dk coach [UNIT] FN")
         return USAGE
     if runner(cfg) is None:
-        print(f"error: {UNAVAILABLE}")
+        print(f"error: {unavailable(cfg)}")
         return USAGE
     unit_q = unit_q or unit_of_function(cfg, symbol)
     try:
