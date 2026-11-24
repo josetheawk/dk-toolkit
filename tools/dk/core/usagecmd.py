@@ -28,7 +28,24 @@ DEFAULT_SEARCH: dict[str, tuple[str, tuple[str, ...]]] = {}
 DEFAULT_LANDING: tuple[str, ...] = ()
 
 
+def parse_since(text: str) -> datetime | None:
+    """`YYYY-MM-DD`, `YYYY-MM-DD HH:MM` or an ISO time (`T` separator, seconds, zone) -> datetime; None if it is none of these.
+    Without a zone the time is local, like the log's own."""
+    text = text.strip()
+    for fmt in ("%Y-%m-%d", "%Y-%m-%d %H:%M"):
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            pass
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        return None
+
+
 def read_log(path: Path, since: str = "") -> list[dict]:
+    cut = parse_since(since).astimezone().timestamp() if since and parse_since(since) else None
+    date_only = bool(since) and len(since.strip()) == 10
     rows = []
     try:
         lines = path.read_text(errors="replace").splitlines()
@@ -39,7 +56,8 @@ def read_log(path: Path, since: str = "") -> list[dict]:
             row = json.loads(line)
         except ValueError:
             continue                                   # a torn or foreign line
-        if isinstance(row, dict) and row.get("time") and (not since or row["time"][:10] >= since):
+        if isinstance(row, dict) and row.get("time") and (not since or (row["time"][:10] >= since.strip() if date_only or cut is None
+                                                                   else _when(row) >= cut)):
             rows.append(row)
     return sorted(rows, key=lambda r: _when(r))
 
@@ -245,10 +263,8 @@ def render(a: dict) -> list[str]:
 
 def run(cfg: Config, args: argparse.Namespace) -> int:
     if args.since:
-        try:
-            datetime.strptime(args.since, "%Y-%m-%d")
-        except ValueError:
-            print(f"error: --since wants YYYY-MM-DD, not {args.since}")
+        if parse_since(args.since) is None:
+            print(f"error: --since wants YYYY-MM-DD, \"YYYY-MM-DD HH:MM\" or an ISO time, not {args.since}")
             return USAGE
     path = Path(args.log).expanduser() if args.log else usage.log_path(cfg)
     if path is None:
@@ -270,7 +286,7 @@ def run(cfg: Config, args: argparse.Namespace) -> int:
 def _configure(p: argparse.ArgumentParser) -> None:
     sub = p.add_subparsers(dest="action", required=True)
     r = sub.add_parser("report", help="per command, per search tool, unlanded functions and guards")
-    r.add_argument("--since", default="", metavar="DATE", help="only runs on or after YYYY-MM-DD")
+    r.add_argument("--since", default="", metavar="DATE", help="only runs on or after this: YYYY-MM-DD, \"YYYY-MM-DD HH:MM\" or an ISO time (local unless it has a zone)")
     r.add_argument("--json", action="store_true", help="the analysis as JSON")
     r.add_argument("--log", default="", help="read this log instead of the configured one")
 

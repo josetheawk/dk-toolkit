@@ -6,7 +6,8 @@ that a variant it is about to compile scored 98.7% for someone else an hour ago.
 the function's definition with whitespace folded: the same text is the same attempt whoever wrote it.
 
 Fields: key, percent (None: it did not compile), what (a short label), tool, worktree, time, base (the
-match percent the function had when the attempt was made).
+match percent the function had when the attempt was made), text_path (when the caller gave the variant's
+source text: a copy saved under `build/dk/attempts/<function>/<key>.txt`, so a best variant can be reproduced).
 """
 
 from __future__ import annotations
@@ -24,6 +25,17 @@ from .usage import main_checkout, worktree_name
 def path(root: Path, function: str) -> Path:
     safe = re.sub(r"[^A-Za-z0-9_.-]", "_", function)[:120]
     return main_checkout(root) / "build" / "dk" / "attempts" / f"{safe}.jsonl"
+
+
+def text_file(root: Path, function: str, k: str) -> Path:
+    return path(root, function).with_suffix("") / f"{k}.txt"
+
+
+def saved_text(root: Path, row: dict) -> str | None:
+    """The variant text kept for a memo row (None: none was recorded)."""
+    rel = row.get("text_path")
+    p = main_checkout(root) / rel if rel else None
+    return p.read_text() if p is not None and p.is_file() else None
 
 
 def key(definition: str) -> str:
@@ -59,7 +71,14 @@ def record(root: Path, function: str, tool: str, rows: list[dict], base: float |
             if not k:
                 continue
             pct = r.get("percent")
-            f.write(json.dumps({"key": k, "percent": None if pct is None else round(pct, 2), "what": " ".join(str(r.get("what", "")).split())[:160],
+            extra = {}
+            if r.get("text"):
+                t = text_file(root, function, k)
+                if not t.is_file():
+                    t.parent.mkdir(parents=True, exist_ok=True)
+                    t.write_text(r["text"])
+                extra["text_path"] = str(t.relative_to(main_checkout(root)))
+            f.write(json.dumps({**extra, "key": k, "percent": None if pct is None else round(pct, 2), "what": " ".join(str(r.get("what", "")).split())[:160],
                                 "tool": tool, "worktree": who, "time": stamp,
                                 **({"base": round(base, 2)} if base is not None else {})}) + "\n")
             f.flush()
@@ -80,7 +99,8 @@ def seen(rows: list[dict]) -> dict[str, dict]:
 def tried(row: dict) -> str:
     pct = row.get("percent")
     return (f"tried before: {row.get('worktree', '?')} {row.get('time', '')[-5:]} with {row.get('tool', '?')}, "
-            + ("did not compile" if pct is None else f"{pct:.2f}%"))
+            + ("did not compile" if pct is None else f"{pct:.2f}%")
+            + (f"; text: {row['text_path']}" if row.get("text_path") else ""))
 
 
 def summary(rows: list[dict], top: int = 3) -> list[str]:

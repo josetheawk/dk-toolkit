@@ -417,9 +417,10 @@ def run_atoms(cfg, args, unit: dict, src: str, span: tuple[int, int], variants: 
         ranked = sorted((r for r in rows if not r.error), key=lambda r: r.key)
         report(rows, ranked, atoms, base, args.oracle, args.top)
         from ...core import attempts                    # shared with every worktree: nobody compiles these again blind
-        from .trycmd import attempt_key
+        from .trycmd import _definition_text, attempt_key
         attempts.record(cfg.root, args.function, "try", [
-            {"key": attempt_key(r.text, args.function, src), "percent": None if r.error else r.percent, "what": describe(r, atoms)}
+            {"key": attempt_key(r.text, args.function, src), "percent": None if r.error else r.percent, "what": describe(r, atoms),
+             "text": _definition_text(r.text, args.function)}
             for r in rows if r.atoms or r.name], base.percent)
         if args.json:
             import json

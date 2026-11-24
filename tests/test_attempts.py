@@ -56,3 +56,23 @@ class AttemptMemoTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AttemptTextTest(unittest.TestCase):
+    def test_variant_text_is_saved_with_its_score_and_read_back(self):
+        was = os.environ.pop("DK_ATTEMPTS", None)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp) / "repo"
+                (root / ".git").mkdir(parents=True)
+                body = "int f(int a) {\n    return a + 1;\n}"
+                attempts.record(root, "f__Fi", "try", [{"definition": body, "text": body, "percent": 98.7, "what": "a + 1"}])
+                row = attempts.load(root, "f__Fi")[0]
+                self.assertEqual(attempts.saved_text(root, row), body)
+                self.assertIn(row["text_path"], attempts.tried(row))
+                # a row without text records no path, and saved_text says so
+                attempts.record(root, "f__Fi", "try", [{"definition": "x", "percent": 1.0, "what": "x"}])
+                self.assertIsNone(attempts.saved_text(root, attempts.load(root, "f__Fi")[1]))
+        finally:
+            if was is not None:
+                os.environ["DK_ATTEMPTS"] = was

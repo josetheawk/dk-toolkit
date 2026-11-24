@@ -7,6 +7,7 @@ delta once that builds and matches in a clean worktree (see unitcommit).
 from __future__ import annotations
 
 import argparse
+import re
 
 from . import freshness as fresh
 from ...core.command import MISMATCH, OK, USAGE, Command, hint
@@ -14,6 +15,13 @@ from ...core.config import Config
 from ...core.usage import note, refusal_kind
 from .matching import MatchError, commit_gate, resolve_unit, score
 from .unitcommit import commit_units
+
+
+def saved_line(detail: str) -> str:
+    """The closing line of a save: `saved: <hash> (<n> files)`, from commit_units' detail text."""
+    m = re.match(r"([0-9a-f]{7,40})\b", detail)
+    n = re.search(r"\((\d+) file", detail)
+    return f"saved: {m.group(1) if m else detail.split()[0] if detail.split() else '?'}" + (f" ({n.group(1)} files)" if n else "")
 
 
 def run(cfg: Config, args: argparse.Namespace) -> int:
@@ -56,6 +64,7 @@ def run(cfg: Config, args: argparse.Namespace) -> int:
         return MISMATCH if detail.startswith("below the progress floor") else OK
     print(f"committed: WIP {'; '.join(lines)} ({detail})")
     hint(f"check {args.target[0]}", "next")
+    print(saved_line(detail))         # last, so a reader of the final line gets the hash
     return OK
 
 

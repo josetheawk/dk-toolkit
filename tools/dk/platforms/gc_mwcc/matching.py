@@ -41,6 +41,7 @@ class UnitScore:
     layout_problems: list[str] = field(default_factory=list)
     stripped: list[str] = field(default_factory=list)    # in source, absent from target (linker drops them)
     weak_copies: list[str] = field(default_factory=list)  # data the original link discarded (weak copies, stripped-only)
+    needs_split: dict[str, int] = field(default_factory=dict)  # name -> address: ours sits inside an auto label symbols.txt has
     data_problems: list[str] = field(default_factory=list)  # vtable slots pointing at other functions
     link_notes: list[str] = field(default_factory=list)     # what the link will do differently (not scored)
 
@@ -1022,6 +1023,26 @@ def unnamed_copies(cfg: Config, base: Elf, stripped: list[str]) -> list[str]:
     return out
 
 
+_AUTO_LABEL = re.compile(r"^lbl_([0-9A-Fa-f]{8})$")
+
+
+def needs_split_at(target_elf: Elf, section: str, ranges: list[tuple[int, int, str]]) -> dict[str, int]:
+    """name -> address for each (start, end, name) range of our section that lies inside one auto
+    label (`lbl_ADDR`) of the target's same section: symbols.txt has no symbol of its own there."""
+    labels = []
+    for sym in target_elf.symbols:
+        m = _AUTO_LABEL.match(sym.name)
+        if m and sym.size and 0 < sym.shndx < len(target_elf.sections) and target_elf.sections[sym.shndx].name == section:
+            labels.append((sym.value, sym.value + sym.size, int(m.group(1), 16)))
+    out = {}
+    for lo, hi, name in ranges:
+        for a, b, address in labels:
+            if a <= lo and hi <= b and (hi - lo) < (b - a):
+                out[name] = address + (lo - a)
+                break
+    return out
+
+
 def score(cfg: Config, unit_name: str, target: Path, base: Path) -> UnitScore:
     from .objcache import objdiff_json
     # data_value: a relocation only matches if the data it points at matches too (catches a wrong
@@ -1073,6 +1094,9 @@ def score(cfg: Config, unit_name: str, target: Path, base: Path) -> UnitScore:
                                                        {k: {n for _, _, n in v} - kept for k, v in weak.items()}):
                     pct = 100.0
                     result.weak_copies += [name for _, _, name in ranges if name not in kept]
+            if ranges and result.weak_copies:
+                result.needs_split.update({n: a for n, a in needs_split_at(target_elf, sec["name"], ranges).items()
+                                           if n in result.weak_copies})
             result.data[sec["name"]] = pct
 
     # Layout after dead-stripping: functions the target lacks are dropped by the linker when
@@ -1194,8 +1218,11 @@ def render(s: UnitScore, known_layout: set[str] | None = None) -> list[str]:
         lines.append("  data: " + "  ".join(f"{k} {v:.2f}%" for k, v in sorted(s.data.items())))
     if s.stripped:
         lines.append(f"  dead-stripped (in source, not in target): {', '.join(s.stripped)}")
-    if s.weak_copies:
-        lines.append(f"  data the original link discarded (weak copies, used only by stripped code; ignored): {', '.join(sorted(set(s.weak_copies)))}")
+    for name, address in sorted(s.needs_split.items()):
+        lines.append(f"  {name}: not in symbols.txt: needs a symbol split at 0x{address:08X} (dk symbol split)")
+    discarded = sorted(set(s.weak_copies) - set(s.needs_split))
+    if discarded:
+        lines.append(f"  data the original link discarded (weak copies, used only by stripped code; ignored): {', '.join(discarded)}")
     if s.data_problems:
         lines.append("  vtables: MISMATCH (a slot points at another function: an override in the wrong slot?)")
         lines += [f"    {p}" for p in s.data_problems]

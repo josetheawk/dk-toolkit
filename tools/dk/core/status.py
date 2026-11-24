@@ -12,12 +12,24 @@ from .progress import load_report, summary_lines
 from .util import sha1_file
 
 
-def _git_dirty(cfg: Config) -> int | None:
+def _git_dirty(cfg: Config) -> list[str] | None:
+    """The uncommitted paths (`git status --porcelain` names, renames as `old -> new`); None without git."""
     try:
         out = subprocess.run(["git", "status", "--porcelain"], cwd=cfg.root, capture_output=True, text=True, check=True)
     except (OSError, subprocess.CalledProcessError):
         return None
-    return len([line for line in out.stdout.splitlines() if line.strip()])
+    return [line[3:] for line in out.stdout.splitlines() if line.strip()]
+
+
+def dirty_lines(files: list[str], cap: int = 15) -> list[str]:
+    """The status lines for uncommitted files: a count, the first `cap` names, and how many more."""
+    if not files:
+        return []
+    out = [f"git: {len(files)} uncommitted change(s)"]
+    out += [f"  {f}" for f in files[:cap]]
+    if len(files) > cap:
+        out.append(f"  ... and {len(files) - cap} more")
+    return out
 
 
 def checks(cfg: Config) -> list[tuple[bool, str, str]]:
@@ -52,8 +64,8 @@ def run(cfg: Config, args: argparse.Namespace) -> int:
     for line in (extra(cfg) if extra else []):
         print("  " + line)
     dirty = _git_dirty(cfg)
-    if dirty:
-        print(f"  git: {dirty} uncommitted change(s)")
+    for line in dirty_lines(dirty or []):
+        print("  " + line)
     print("  phase guide: playbook/process.md")
     if next_cmd:
         hint(next_cmd)

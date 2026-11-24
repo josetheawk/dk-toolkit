@@ -79,10 +79,10 @@ def run_batch(cfg: Config, path: Path) -> int:
     from .matching import MatchError, resolve_unit
     from .regs import unit_of_function
     rows = []
-    for line in path.read_text().splitlines():
-        words = line.split("#")[0].split()
-        if not words:
-            continue
+    entries = [w for w in (ln.split("#")[0].split() for ln in path.read_text().splitlines()) if w]
+    print(f"coach batch: {len(entries)} function(s) to diagnose; one line each as it finishes, "
+          f"then the list most workable first", flush=True)
+    for done, words in enumerate(entries, 1):
         symbol = words[-1]
         unit_q = words[0] if len(words) > 1 else unit_of_function(cfg, symbol)
         try:
@@ -92,11 +92,13 @@ def run_batch(cfg: Config, path: Path) -> int:
         except (MatchError, OSError, KeyError) as e:
             facts, err = None, str(e)
         if facts is None:
-            print(f"   error    {symbol}: {err[:120]}", flush=True)
+            print(f"[{done}/{len(entries)}]    error    {symbol}: {err[:120]}", flush=True)
             continue
         d = coach.diagnose(facts, unit["name"], symbol)
         rules = sum(1 for x in d.signature[1:] if "/" in x)
-        rows.append((coach.triage_key(d.klass, rules, d.recipes), coach.triage_line(symbol, unit["name"], facts["percent"], d)))
+        tline = coach.triage_line(symbol, unit["name"], facts["percent"], d)
+        rows.append((coach.triage_key(d.klass, rules, d.recipes), tline))
+        print(f"[{done}/{len(entries)}] {tline.strip()}", flush=True)
     for _key, line in sorted(rows):
         print(line)
     print(f"{len(rows)} function(s), most workable first: order-only with one rule, then rows; leave stuck, "

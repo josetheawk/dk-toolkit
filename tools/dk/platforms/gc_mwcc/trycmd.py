@@ -166,6 +166,12 @@ def definition(src: str, symbol: str) -> tuple[int, int] | None:
     return f.head_start, f.close + 1
 
 
+def _definition_text(text: str, symbol: str) -> str:
+    """The variant's definition of the function (the whole text when it has none), kept in the attempt memo."""
+    span = definition(text, symbol)
+    return text[span[0]:span[1]] if span else text
+
+
 def attempt_key(text: str, symbol: str, base: str | None = None) -> str:
     """The attempt memo's key for a unit source: its definition of the function (core/attempts.py), so the
     same definition is the same attempt whether `try`, its atoms or `close` wrote it. With `base` (the unit's
@@ -540,7 +546,7 @@ def run(cfg: Config, args: argparse.Namespace) -> int:
         note = f"  ({v.note})" if v.note else ""
         if s is None:
             print(f"  {v.tag}: does not compile: {' / '.join(x.strip() for x in err)[:300]}   | {v.summary}{again}")
-            rows.append({"key": key, "percent": None, "what": v.summary})
+            rows.append({"key": key, "percent": None, "what": v.summary, "text": _definition_text(v.text, args.function)})
             continue
         got = {f.name: f.percent for f in s.functions}
         pct = got.get(args.function, 0.0)
@@ -550,7 +556,7 @@ def run(cfg: Config, args: argparse.Namespace) -> int:
             codes.setdefault(code, v.tag)
         print(f"  {v.tag}: {pct:6.2f}%" + (f"  (worse: {', '.join(worse[:4])})" if worse else "")
               + f"   | {v.summary}{note}{same}{again}")
-        rows.append({"key": key, "percent": pct, "what": v.summary})
+        rows.append({"key": key, "percent": pct, "what": v.summary, "text": _definition_text(v.text, args.function)})
         if not worse and (best is None or pct > best[1]):
             best = (v, pct)
     attempts.record(cfg.root, args.function, "try", rows, before.get(args.function))

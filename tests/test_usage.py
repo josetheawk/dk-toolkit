@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+from datetime import datetime
 import os
 import tempfile
 import unittest
@@ -246,6 +247,21 @@ class ReportTest(unittest.TestCase):
             self.assertEqual(len(usagecmd.read_log(log)), 12)
             self.assertEqual(len(usagecmd.read_log(log, "2026-11-11")), 1)
         self.assertEqual(usagecmd.render(usagecmd.analyze([], {}, ())), ["The usage log has no runs in this period."])
+
+
+    def test_since_takes_a_date_a_minute_or_an_iso_time(self):
+        rows = [{"time": "2026-11-23T10:00:00+00:00", "cmd": "a"}, {"time": "2026-11-23T14:30:00+00:00", "cmd": "b"},
+                {"time": "2026-11-24T01:00:00+00:00", "cmd": "c"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "log.jsonl"
+            log.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+            self.assertEqual(len(usagecmd.read_log(log, "2026-11-24")), 1)
+            self.assertEqual([r["cmd"] for r in usagecmd.read_log(log, "2026-11-23T12:00:00+00:00")], ["b", "c"])
+            self.assertEqual([r["cmd"] for r in usagecmd.read_log(log, "2026-11-23T14:30:01+00:00")], ["c"])
+            local = datetime.fromisoformat("2026-11-23T12:00:00+00:00").astimezone().strftime("%Y-%m-%d %H:%M")
+            self.assertEqual([r["cmd"] for r in usagecmd.read_log(log, local)], ["b", "c"])
+        self.assertIsNone(usagecmd.parse_since("yesterday"))
+        self.assertIsNotNone(usagecmd.parse_since("2026-11-23 14:30"))
 
 
 if __name__ == "__main__":

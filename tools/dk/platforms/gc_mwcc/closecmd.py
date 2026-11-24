@@ -1291,9 +1291,9 @@ def close_one(cfg: Config, unit: dict, symbol: str, opts: Options, apply: bool, 
         log(line)
     res = closer.run()
     if res.text is not None and not res.error and (res.exact or res.best > res.start):
-        from .trycmd import attempt_key
+        from .trycmd import _definition_text, attempt_key
         attempts.record(cfg.root, symbol, "close", [{"key": attempt_key(res.text, symbol, start_text), "percent": 100.0 if res.exact else res.best,
-                                                      "what": " + ".join(res.labels)}], res.start)
+                                                      "what": " + ".join(res.labels), "text": _definition_text(res.text, symbol)}], res.start)
     moved = changed_since(watched)
     if moved:
         # the search compiled copies of the source as it was at the start: its result does not have this edit

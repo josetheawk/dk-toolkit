@@ -144,6 +144,35 @@
   size never stop a reuse. Apply: when the target re-reads with no such write between, the field is `volatile`
   in the original (a field shared with an interrupt callback is the usual case: check the struct, not the
   function); `./dk regs <unit> <fn>` names the re-read/reused offsets.
+- **A result that keeps its older operand's register is a variable changed in place (`T x = a; x op= b;`).** Why: a
+  compound assignment keeps one value for the variable, coloured as a named local after every temporary; one
+  expression makes temporaries, coloured newest first, and the result takes the newer operand's register.
+  Detect: only scratch registers differ on one line (often floats), the solver prints temp-temp rules between
+  code-generation values or "not reachable"; the target has `op rA, rA, rB` where ours has `op rB, rA, rB`, or it
+  loads the last member operand after the running value exists. Apply: name the part that keeps its register
+  (`float d = a; d *= k;`, one statement per step, the vector's three copies first) and leave the rest in the last
+  expression; a declaration-order rule may remain. A local reused for a second value does the same.
+- **A scratch value that skips the register of an "unused" parameter means the parameter is passed on.** Why: an
+  argument that stays in its incoming register for a later call is live from entry and costs no instruction.
+  Detect: the first loaded pointer sits in r6 where ours has r4 (r4/r5 hold parameters), no other row differs.
+  Apply: find the call before which nothing moves that register; its prototype here has an argument too few
+  (other units declare the real one); pass the parameter.
+- **A loop counter coloured after the loop's strength-reduction temp, loaded with its own `li` while that temp
+  copies another variable's zero (`mr`), is the caller's variable passed to the inlined loop by reference.** Why:
+  an inline's locals are compiler objects (coloured before loop temps; equal constants are copied), a caller's
+  named local is not. Apply: `unsigned i; Helper(self, …, i);` with `for (i = 0; …)` inside; the same holds for a
+  result (`T* r; Helper(…, r); return r;`: it also gives the separate `li r3, 0` of an early exit) and for state the
+  target colours like the caller's locals. Detect the second level by the stack: a struct local of a deeper
+  inline sits below the outer one's. Needs review each time (it changes a helper's signature).
+- **An inline's locals are coloured in reverse declaration order but their constants are loaded in evaluation
+  order.** So when the first `li` belongs to the higher register of a `li`/`mr` pair, declare the locals in
+  reverse colour order and assign them afterwards in source order (`int n; T* p; p = 0; n = -1;`). By-value
+  arguments of an inline are numbered first to last and evaluated last to first: a z, y, x evaluation order
+  with x, y, z objects is one call taking the three values.
+- **A pointer to a member struct more than 32K into its object is kept as `addis` alone**, each field's low part
+  folded into its displacement (`addis r28, r3, 2; lfs f0, -0x6180(r28)`). Write `T* t = &big->sub;` and `t->f`;
+  no `(char*)big + 0x20000` arithmetic is needed. Read through an inline accessor the pointer colours before
+  the caller's common-subexpression temps.
 
 ## Inlining
 
