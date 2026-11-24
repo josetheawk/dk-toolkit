@@ -189,3 +189,16 @@ class VariantLabels(unittest.TestCase):
                                    tryatoms.Row((), "", percent=95.0, key=(0, False, -95.0)), [], False)
         self.assertIn("no better than now", plain)
         self.assertEqual(tryatoms.describe(best, [], long=True), "v2 [x.cpp#2]: f: +1 -1 lines")
+
+
+class ApplyBestTest(unittest.TestCase):
+    def test_apply_best_needs_a_strict_gain(self):
+        from tools.dk.platforms.gc_mwcc.trycmd import _configure, apply_best_ok
+        import argparse
+        self.assertTrue(apply_best_ok(94.0, 91.7))
+        self.assertFalse(apply_best_ok(91.7, 91.7))
+        self.assertFalse(apply_best_ok(90.0, 91.7))
+        p = argparse.ArgumentParser()
+        _configure(p)
+        self.assertTrue(p.parse_args(["u", "f", "v.cpp", "--apply-best"]).apply_best)
+        self.assertFalse(p.parse_args(["u", "f", "v.cpp"]).apply_best)

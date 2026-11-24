@@ -12,7 +12,8 @@ is (merge_variant; what cannot be merged is named, not compiled). Each is compil
 parallel and reported as `vK [label or FILE#K]` with the function's score, a one-line summary of what it
 changed, any function of the unit that it makes worse, `same code as …` for a repeat; a variant whose
 text repeats an earlier one is collapsed, not compiled; the last line says which is best and why.
-`--apply` writes the best one into the source when it is exact and nothing else got worse.
+`--apply` writes the best one into the source when it is exact and nothing else got worse;
+`--apply-best` also writes a better near miss (strictly higher than the current source, nothing else worse).
 
 Why: the inner loop of matching by hand is "write three versions of this body, see which one
 scores best"; without this every agent scripts it again (copy the file, splice, compile, score).
@@ -580,7 +581,19 @@ def run(cfg: Config, args: argparse.Namespace) -> int:
             hint(f"check {args.unit} --function {args.function} --private")
             return OK
         print(f"  not applied: the best variant ({v.tag}) is {pct:.2f}%")
+    if getattr(args, "apply_best", False):
+        if apply_best_ok(pct, now):
+            source.write_text(v.text)
+            print(f"applied: {v.name} {now:.1f}% -> {pct:.1f}%")
+            hint(f"check {args.unit} --function {args.function} --private")
+        else:
+            print(f"not applied: best variant {v.name} is {pct:.1f}%, not above the current {now:.1f}%")
     return OK if pct == 100.0 else MISMATCH
+
+
+def apply_best_ok(pct: float, now: float) -> bool:
+    """--apply-best: the best variant (already free of regressions elsewhere) must beat the source strictly."""
+    return pct > now
 
 
 @dataclass
@@ -618,6 +631,9 @@ def _configure(p: argparse.ArgumentParser) -> None:
     p.add_argument("variants", nargs="?", help=f"a file of alternative definitions, separated by lines `{SEPARATOR}` "
                                                "(optional with --replace / --atoms)")
     p.add_argument("--apply", action="store_true", help="write the best variant when it is exact and nothing got worse")
+    p.add_argument("--apply-best", action="store_true", help="write the best variant when it scores strictly higher "
+                   "than the current source for the function and no other function got worse (a near miss too); "
+                   "prints `applied: LABEL OLD%% -> NEW%%` or why not")
     p.add_argument("--tried", action="store_true", help="print the attempt memo for this function (what try and close "
                    "already compiled in any worktree, best first; build/dk/attempts/ in the main checkout) and stop")
     p.add_argument("--show", type=int, default=-1, metavar="K", help="also print variant K's instruction diff (1 = the "

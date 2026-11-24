@@ -439,6 +439,8 @@ def run_atoms(cfg, args, unit: dict, src: str, span: tuple[int, int], variants: 
             show_variant(cfg, unit, ranked[k - 1].text, args.function, cfg.root / "build" / "dk" / "try-atoms" / "show", getattr(args, "show_rows", 80))
         if best is None:
             return MISMATCH
+        if getattr(args, "apply_best", False):
+            print("not applied: --apply-best works on variant files, not --replace/--atoms/--grid/--oracle")
         if best.percent == 100.0:
             ok, reasons, final = judge_exact(cfg, unit, args.function, src, best.text)
             if not ok:
