@@ -70,6 +70,20 @@ def budget_usage(cfg: Config) -> list[tuple[str, int, int]]:
     return rows
 
 
+def _resolves_from_main(cfg: Config, f: Path, dest: Path, path_part: str) -> bool:
+    """In a dk worktree (<main>/worktrees/<name>), a relative link that leaves the repo was written
+    for the main checkout's location, so check it from the same file's place there. Still a real
+    check (a dead out-of-repo link fails); in-repo links never take this path."""
+    from .usage import main_checkout
+    root = Path(os.path.abspath(cfg.root))
+    main = Path(os.path.abspath(main_checkout(root)))
+    if main == root or path_part.startswith("/"):
+        return False
+    if Path(os.path.abspath(dest)).is_relative_to(root):
+        return False
+    return os.path.exists(os.path.normpath(main / Path(os.path.abspath(f)).relative_to(root).parent / path_part))
+
+
 def lint(cfg: Config) -> list[Problem]:
     problems: list[Problem] = []
     d = cfg.docs
@@ -97,7 +111,7 @@ def lint(cfg: Config) -> list[Problem]:
                 if not path_part:
                     continue
                 dest = (cfg.root / path_part.lstrip("/")) if path_part.startswith("/") else (f.parent / path_part)
-                if not dest.exists():
+                if not dest.exists() and not _resolves_from_main(cfg, f, dest, path_part):
                     problems.append(Problem(cfg.rel(f), i, f"broken link {target}"))
 
     if d.generated.is_dir():
