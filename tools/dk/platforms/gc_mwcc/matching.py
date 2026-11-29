@@ -169,10 +169,19 @@ def run_compile(cfg: Config, args: list[str], cwd: Path | None = None) -> tuple[
 
 def _function_offsets(path: Path) -> dict[str, tuple[str, int, int]]:
     elf = Elf.parse(path.read_bytes())
+    # -sym on makes mwcc put each weak function in a .text section of its own; the linker lays
+    # same-named sections end to end in section order, so offsets are counted across them.
+    start: dict[int, int] = {}
+    end: dict[str, int] = {}
+    for index, sec in enumerate(elf.sections):
+        if index and sec.name:
+            at = (end.get(sec.name, 0) + 3) & ~3
+            start[index] = at
+            end[sec.name] = at + sec.size
     out = {}
     for s in elf.symbols:
         if s.type == 2 and 0 < s.shndx < len(elf.sections):
-            out[s.name] = (elf.sections[s.shndx].name, s.value, s.size)
+            out[s.name] = (elf.sections[s.shndx].name, start.get(s.shndx, 0) + s.value, s.size)
     return out
 
 
@@ -204,12 +213,23 @@ def _weak_extras(target: Path, base: Path) -> tuple[dict[str, list[tuple[int, in
     def symbol_at(section: str, offset: int) -> str | None:
         return next((n for lo, hi, n in by_section.get(section, []) if lo <= offset < hi), None)
 
+    # -sym on: every weak function has a .text section of its own (offsets restart in each), and
+    # the debug sections point at everything; the linker's dead-stripping ignores debug references.
+    by_index: dict[int, list[tuple[int, int, str]]] = {}
+    for s in sized:
+        by_index.setdefault(s.shndx, []).append((s.value, s.value + s.size, s.name))
+
+    def holder_at(index: int, offset: int) -> str | None:
+        return next((n for lo, hi, n in by_index.get(index, []) if lo <= offset < hi), None)
+
     for sec in elf.sections:
+        if sec.name.startswith((".debug", ".line")):
+            continue
         relocs = elf.relocations(sec.index)
         if not relocs:
             continue
         for r in relocs:
-            holder = symbol_at(sec.name, r.offset) or f"@{sec.name}"
+            holder = holder_at(sec.index, r.offset) or f"@{sec.name}"
             # Resolve by address: references often go through a section symbol plus an addend.
             target_name = symbol_at(r.target_section, r.target_value + r.addend) if r.target_section else None
             referrers.setdefault(target_name or r.symbol, set()).add(holder)
