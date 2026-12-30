@@ -92,3 +92,14 @@ Merge duplicate struct definitions into shared headers, and delete obsolete work
 - Invented names presented as real. Use placeholders unless there's evidence.
 - Magic constants that have a symbolic meaning available (enum, define, sizeof).
 - Copy-paste duplicates of an existing inline or helper.
+
+## Large functions cheaply: write the whole unit at once
+
+Measured over one night on a second game: about 400 more exact functions, most of a unit's functions at 85-100% on the first compile. One 5 KB function went from asm to 99% in a few dozen compiles, most of them scripted grids.
+
+1. Print the unit's asm in a compact form (one line per block run, labels renumbered, prologue and epilogue dropped, constants and strings decoded beside it) and read it once, whole. Reading function by function costs more and hides the shared helpers.
+2. Before writing, list what repeats: accessors, sprintf-and-draw lines, slot selection, cleanup. Each repeat becomes one inline helper, and the classes go into one shared header.
+3. Write every function of the unit in one file and compile. Do not polish a function before all exist: literal order, inlining and layout depend on the others.
+4. Read the differing rows of all functions together. A row that appears in several is one shared cause (a field offset, an accessor's form, a missing flag); fix those first. One wrong field offset held back about twenty functions.
+5. Try only small grids after that (2-5 spellings of one helper), then a declaration-order search over the unit.
+6. Stop at registers: when `dk coach` says spill or stuck, save the near miss with its note and take the next unit.
