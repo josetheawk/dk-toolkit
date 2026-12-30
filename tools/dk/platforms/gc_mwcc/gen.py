@@ -132,6 +132,11 @@ class Elem:           # location: element `index` of an array of `size`-byte ele
     via_pointer: bool
 
 
+def is_back(index) -> bool:
+    """An index that steps back from its pointer (`p - i`)."""
+    return isinstance(index, Op) and index.op == "back"
+
+
 @dataclass(frozen=True)
 class Offset:         # pointer + constant, resolved by how it is used
     base: object
@@ -217,6 +222,8 @@ PROTOTYPES = {
     "sprintf": ("int", ("char*", "const char*", "...")), "printf": ("int", ("const char*", "...")),
 }
 _INT_OPS = {"add": "+", "subf": "-", "mullw": "*", "and": "&", "or": "|", "xor": "^"}
+_FUSED_OPS = {"fmadds": ("+", False, "float"), "fmsubs": ("-", False, "float"), "fnmsubs": ("-", True, "float"),
+              "fmadd": ("+", False, "double"), "fmsub": ("-", False, "double"), "fnmsub": ("-", True, "double")}
 _FLOAT_OPS = {"fadds": ("+", "float"), "fsubs": ("-", "float"), "fmuls": ("*", "float"), "fdivs": ("/", "float"),
               "fadd": ("+", "double"), "fsub": ("-", "double"), "fmul": ("*", "double"), "fdiv": ("/", "double")}
 
@@ -492,24 +499,30 @@ def set_before(insns: list[Insn], seq: int, kind: str, targets: set) -> int:
 
 
 def infer_signature(insns: list[Insn], signature=None) -> tuple[int, int]:
-    """(GPR, FPR) parameter counts: the highest argument register read before it is written,
-    scanning up to the first call (whose own parameters count as reads)."""
-    written: set[str] = set()
-    top_r = top_f = 0
-    for insn in insns:
+    """(GPR, FPR) parameter counts: the highest argument register some path from the entry
+    reads before writing it, each path followed up to its first call (whose own parameters
+    count as reads)."""
+    at = {insn.address: i for i, insn in enumerate(insns)}
+    args = frozenset([f"r{n}" for n in range(3, 11)] + [f"f{n}" for n in range(1, 9)])
+    live: dict[int, frozenset] = {}                 # instruction -> argument registers still incoming there
+    params: set[str] = set()
+    todo = [(0, args)] if insns else []
+    while todo:
+        i, incoming = todo.pop()
+        before = live.get(i, frozenset())
+        if i >= len(insns) or incoming <= before:
+            continue
+        incoming = live[i] = before | incoming
+        insn = insns[i]
         reads, writes = _reads_writes(insn, signature)
-        for r in reads:
-            if r in written:
-                continue
-            n = int(r[1:])
-            if r[0] == "r" and 3 <= n <= 10:
-                top_r = max(top_r, n - 2)
-            elif r[0] == "f" and 1 <= n <= 8:
-                top_f = max(top_f, n)
-        written.update(writes)
-        if insn.op in ("bl", "b", "bctrl", "blr"):
-            break
-    return top_r, top_f
+        params.update(incoming.intersection(reads))
+        after, to = incoming - set(writes), at.get(_target(insn))
+        if to is not None and insn.op.startswith("b"):
+            todo.append((to, after))
+        if insn.op not in ("bl", "b", "bctrl", "bctr", "blr", "blrl"):
+            todo.append((i + 1, after))
+    return (max([int(r[1:]) - 2 for r in params if r[0] == "r"], default=0),
+            max([int(r[1:]) for r in params if r[0] == "f"], default=0))
 
 
 @dataclass(frozen=True)
@@ -772,6 +785,8 @@ class _Executor:
         d = ix.disp + disp
         base = ix.base
         holder = isinstance(base, tuple)
+        if is_back(ix.index) and (holder or not 0 <= d < ix.size):
+            raise Unsupported("element before its array")
         container = base[1] if holder else base
         if not holder and isinstance(container, Param) and container.reg == "r3" and self.this_is_object:
             holder = True                       # this->mS[i]: an array inside the object
@@ -797,6 +812,23 @@ class _Executor:
         if not via:
             self.out.nodes.setdefault(container, {})
         return Elem(container, start, ix.index, ix.size, sub_off, via)
+
+    def step_back(self, p, k):
+        """p - k as an element address (`p - i`), if p can be a pointer and k is a scaled index."""
+        if not (isinstance(p, Load) and p.ctype in ("int", "unsigned int") or isinstance(p, Param) and p.reg in self.out.own
+                and self.out.own[p.reg].text.endswith("*")):
+            return None
+        ix = self.index_ptr(p, k)
+        if ix is None or ix.disp or isinstance(ix.base, tuple):
+            return None
+        return IndexPtr(ix.base, Op("back", (ix.index,), "int"), ix.size, 0, Op("-", (p, k), "int"))
+
+    def holds_pointer(self, base) -> bool:
+        """A pointer loaded through a parameter that the mangled name types `T**`."""
+        if isinstance(base, Load) and isinstance(base.loc, Field) and base.loc.offset == 0 and isinstance(base.loc.base, Param):
+            t = self.out.own.get(base.loc.base.reg)
+            return t is not None and t.text.replace(" ", "").endswith("**")
+        return False
 
     def pointer(self, value, disp: int) -> Field:
         """The location `disp(value)`, where value must be a pointer."""
@@ -860,6 +892,9 @@ class _Executor:
     def elem_field(self, loc: Elem, ctype: str) -> None:
         fields = self.out.arrays[(loc.base, loc.start, loc.via_pointer)]["fields"]
         old = fields.get(loc.sub)
+        if is_back(loc.index) and old and {old, ctype} == {"int", "float"}:
+            fields[loc.sub] = "int"             # one stack of words read both ways: the load casts
+            return
         if old and old != ctype and {old, ctype} not in ({"short", "unsigned short"}, {"int", "unsigned int"}):
             raise Unsupported(f"array element field accessed as {old} and {ctype}")
         fields[loc.sub] = ctype if not old or ctype.startswith("unsigned") else old
@@ -872,16 +907,28 @@ class _Executor:
         self.out.nodes.setdefault(StackObj(start), {})
         return Field(StackObj(start), off - start)
 
+    def plain_number(self, base) -> bool:
+        """Nothing says `base` points at something: not dereferenced so far, not `this`, not typed as a pointer."""
+        if base in self.as_base or self.holds_pointer(base):
+            return False
+        if isinstance(base, Param):
+            own = self.out.own.get(base.reg)
+            return base.reg.startswith("r") and not (base.reg == "r3" and self.this_is_object) \
+                and not (own is not None and own.text.endswith(("*", "&")))
+        return True
+
     def as_value(self, value):
         """A register value used as a number: params become int params."""
         if isinstance(value, IndexPtr) and value.raw is not None and not isinstance(value.base, tuple) \
-                and value.base not in self.as_base and not (isinstance(value.base, Param) and value.base.reg == "r3"
+                and not self.holds_pointer(value.base) and value.base not in self.as_base and not (isinstance(value.base, Param) and value.base.reg == "r3"
                                                             and self.this_is_object):
             self.raw_bases.add(value.base)
             value = value.raw                   # nothing made it a pointer: plain integer arithmetic
             for x in _walk(value):
                 if isinstance(x, Param) and x.reg.startswith("r"):
                     self.out.int_params.setdefault(x.reg, "int")
+        if isinstance(value, Offset) and isinstance(value.base, (Load, Param)) and self.plain_number(value.base):
+            value = Op("+", (self.as_value(value.base), Const(value.delta)), "int")      # x + 1 used as a number
         if isinstance(value, Param) and value.reg.startswith("r"):
             if value in self.as_base:
                 raise Unsupported(f"{value.reg} is used both as a number and as a pointer")
@@ -984,6 +1031,9 @@ class _Executor:
                 out.int_params[value.reg] = ctype if ctype != "int" else out.int_params.get(value.reg, "int")
             if isinstance(value, Param) and value.reg.startswith("f") and ctype == "double":
                 out.int_params[value.reg] = "double"
+            stepped = value if isinstance(value, IndexPtr) and is_back(value.index) and self.holds_pointer(value.base) else None
+            if stepped is not None:
+                value = self.elem_address(value)            # *p = *p - i: the pointer itself steps back
             if isinstance(value, IndexPtr):
                 value = self.as_value(value)
                 if isinstance(value, IndexPtr):
@@ -998,6 +1048,10 @@ class _Executor:
             store = Store(loc, value, ctype, seq)
             out.stores.append(store)
             stmts.append(store)
+            if stepped is not None and location_key(stepped.base) == ("load", loc.base, loc.offset) if isinstance(loc, Field) else False:
+                for r, v in st.regs.items():                # the registers that hold it now hold *p
+                    if v == stepped:
+                        st.regs[r] = Load(loc, ctype, seq)
         elif op == "li":
             ref = _SYMREF.match(a[1])
             if ref:
@@ -1037,6 +1091,7 @@ class _Executor:
             if isinstance(src, Const):
                 put(a[0], Const(_s32(src.value + k)))
             elif isinstance(src, (Param, Load, AddrOf, Offset)) and not (isinstance(src, Param) and src.reg in out.int_params) \
+                    and not (isinstance(src, Load) and src.ctype not in ("int", "unsigned int")) \
                     or isinstance(src, VarRef) and src in self.as_base:          # a loop pointer stepping
                 put(a[0], Offset(src.base, src.delta + k) if isinstance(src, Offset) else Offset(src, k))
             else:
@@ -1044,6 +1099,8 @@ class _Executor:
         elif op in ("mr", "fmr"):
             put(a[0], get(a[1]))
         elif op == "add" and (ix := self.index_ptr(get(a[1]), get(a[2])) or self.index_ptr(get(a[2]), get(a[1]))):
+            put(a[0], ix)
+        elif op == "subf" and (ix := self.step_back(get(a[2]), get(a[1]))):
             put(a[0], ix)
         elif op == "subf" and any(self.is_code_address(v) for v in (get(a[1]), get(a[2]))):
             # a function's address compared through cntlzw(a - b): kept as pointers (see _simplify)
@@ -1091,6 +1148,15 @@ class _Executor:
             if isinstance(x, tuple) or isinstance(y, tuple):
                 raise Unsupported("a half-built conversion used")
             put(a[0], Op(sym, (get(a[1]), get(a[2])), ctype))
+        elif op in _FUSED_OPS:                          # fD = fA * fC + fB: a contracted multiply and add
+            sign, negated, ctype = _FUSED_OPS[op]
+            product = Op("*", (get(a[1]), get(a[2])), ctype)
+            if negated:                                 # -(A * C - B) is written B - A * C
+                if sign != "-":
+                    raise Unsupported(f"instruction {op}")
+                put(a[0], Op("-", (get(a[3]), product), ctype))
+            else:
+                put(a[0], Op(sign, (product, get(a[3])), ctype))
         elif op == "fctiwz":
             put(a[0], Op("fctiwz", (get(a[1]),), "double"))
         elif op == "xoris":
@@ -2293,6 +2359,24 @@ def _canonicalize(out: Lifted) -> None:
             continue
         _merge_node(out, b, rep[k])         # (its class too, when a member call bound it)
     out.alias.update({("key", k): r for k, r in rep.items() if isinstance(r, Load)})
+    shared: dict = {}                       # an array pointer read twice is one array: one element layout
+    for k, arr in list(out.arrays.items()):
+        if not isinstance(k[0], Load):
+            continue
+        first = shared.setdefault((key(k[0]), k[1], k[2]), arr)
+        if first is arr:
+            continue
+        if first["size"] != arr["size"]:
+            raise Unsupported("one array indexed with two element sizes")
+        for off, ctype in arr["fields"].items():
+            old = first["fields"].get(off)
+            if old and old != ctype and {old, ctype} not in ({"short", "unsigned short"}, {"int", "unsigned int"}, {"int", "float"}):
+                raise Unsupported(f"array element field accessed as {old} and {ctype}")
+            if {old, ctype} == {"int", "float"} and not (list(first["fields"]) == [0] and first["size"] == 4):
+                raise Unsupported(f"array element field accessed as {old} and {ctype}")
+            first["fields"][off] = "int" if {old, ctype} == {"int", "float"} else \
+                ctype if not old or ctype.startswith("unsigned") else old
+        out.arrays[k] = first
     for b in list(out.embedded):
         if not out.embedded[b]:
             del out.embedded[b]
@@ -2484,6 +2568,11 @@ class Renderer:
     def elem_type(self, key: tuple) -> str:
         arr = self.l.arrays[key]
         fields = arr["fields"]
+        if key[2] and isinstance(key[0], Load) and isinstance(key[0].loc, Field) and isinstance(key[0].loc.base, Param) \
+                and key[0].loc.offset == 0 and key[0].loc.base.reg in self.l.own and list(fields) in ([], [0]):
+            t = self.l.own[key[0].loc.base.reg].text.replace(" ", "")          # T** says what the elements are
+            if t.endswith("**") and SIZES.get(t[:-2]) == arr["size"]:
+                return t[:-2]
         if list(fields) == [0] and SIZES.get(fields[0], 4) == arr["size"]:
             return fields[0]
         base, start, via = key
@@ -2508,12 +2597,26 @@ class Renderer:
             return f"{prefix}_{base.call.callee}_ret"
         return f"{prefix}_obj"
 
+    def elem_child(self, key: tuple, off: int) -> str | None:
+        """The type of the object an element's field points at, when the function uses that object."""
+        for b in list(self.l.nodes) + list(self.l.bound):
+            if isinstance(b, Load) and isinstance(b.loc, Elem) and b.loc.sub == off and not is_back(b.loc.index) \
+                    and self.l.arrays.get(self.array_key(b.loc)) is self.l.arrays[key]:
+                try:
+                    return self.type_name(b)
+                except KeyError:
+                    continue
+        return None
+
     def elem_structs(self) -> list[str]:
-        out = []
+        out, written = [], {}
         for key, arr in sorted(self.l.arrays.items(), key=lambda kv: self.elem_type(kv[0])):
             t = self.elem_type(key)
-            if t in SIZES:
+            if t in SIZES or written.get(t) is arr:            # (one array read through several loads)
                 continue
+            if t in written:
+                raise Unsupported(f"two layouts for {t}")
+            written[t] = arr
             body, cur = [], 0
             for off in sorted(arr["fields"]):
                 ctype = arr["fields"][off]
@@ -2522,7 +2625,8 @@ class Renderer:
                     raise Unsupported("array element fields overlap")
                 if off > cur:
                     body.append(f"    char _pad{cur:X}[0x{off - cur:X}];")
-                body.append(f"    {ctype} m{off:X};")
+                held = self.elem_child(key, off) if ctype in ("int", "unsigned int") else None
+                body.append(f"    {held + '*' if held else ctype} m{off:X};")
                 cur = off + width
             if arr["size"] > cur:
                 body.append(f"    char _pad{cur:X}[0x{arr['size'] - cur:X}];")
@@ -2530,6 +2634,8 @@ class Renderer:
         return out
 
     def via_pointer_type(self, base) -> str | None:
+        if self.word_pointer(base):
+            return f"{self.word_pointer(base)}*"
         for key in self.l.arrays:
             if key[2] and self.rep(key[0]) == self.rep(base):
                 if self.l.nodes.get(self.rep(base)):
@@ -2580,9 +2686,38 @@ class Renderer:
         return (isinstance(base, Param) and not (self.n.member and base.reg == "r3")
                 and list(fields) == [0] and not self.l.embedded.get(base) and base not in self.l.vptrs)
 
+    def deref(self, e) -> str:
+        """`e` as the object pointer before `->`: a value the source holds as void* or int is cast to its class."""
+        text = self.expr(e, False)
+        if e in self.temps:
+            return text
+        if isinstance(e, Param) and e.reg in self.l.own and self.l.own[e.reg].text.replace(" ", "") == "void*":
+            return f"static_cast<{self.type_name(e)}*>({self.expr(e)})"
+        if isinstance(e, Load) and isinstance(e.loc, Elem) and is_back(e.loc.index) and self.elem_type(self.array_key(e.loc)) == "int":
+            return f"reinterpret_cast<{self.type_name(e)}*>({self.expr(e)})"
+        return text
+
+    def back_text(self, loc: Elem) -> str:
+        return f"{self.expr(loc.base, False)} - {self.expr(loc.index.args[0], False)}"
+
+    def word_pointer(self, base) -> str | None:
+        """T for a T* read through a parameter the mangled name types `T**`, used for whole T's only."""
+        if not (isinstance(base, Load) and isinstance(base.loc, Field) and base.loc.offset == 0 and isinstance(base.loc.base, Param)
+                and base.loc.base.reg in self.l.own):
+            return None
+        t = self.l.own[base.loc.base.reg].text.replace(" ", "")
+        fields = self.l.nodes.get(self.rep(base), {})
+        if not t.endswith("**") or t[:-2] not in SIZES or set(fields) - {0} \
+                or fields and SIZES.get(fields[0]) != SIZES[t[:-2]] or self.l.embedded.get(self.rep(base)):
+            return None
+        return t[:-2]
+
     def lvalue(self, loc) -> str:
         if isinstance(loc, GlobalVar):
             return loc.sym
+        if isinstance(loc, Elem) and is_back(loc.index):
+            head = self.back_text(loc)
+            return f"*({head})" if self.elem_type(self.array_key(loc)) in SIZES else f"({head})->{self.field_name(loc.sub)}"
         if isinstance(loc, Elem):
             index = self.expr(loc.index)
             if loc.via_pointer:
@@ -2602,9 +2737,9 @@ class Renderer:
             return self.field_name(loc.offset)
         if self.is_ref(base) and not self.scalar_deref(base):
             return f"{self.n.params[base.reg]}.{self.field_name(loc.offset)}"
-        if self.scalar_deref(base):
+        if self.scalar_deref(base) or loc.offset == 0 and self.word_pointer(base):
             return f"*{self.expr(base, False)}"
-        return f"{self.expr(base)}->{self.field_name(loc.offset)}"
+        return f"{self.deref(base)}->{self.field_name(loc.offset)}"
 
     def expr(self, e, top: bool = True) -> str:
         if e in self.temps:
@@ -2624,7 +2759,12 @@ class Renderer:
         if isinstance(e, Literal):
             return float_literal(e.raw)
         if isinstance(e, Load):
+            if isinstance(e.loc, Elem) and is_back(e.loc.index) and e.ctype == "float" \
+                    and self.elem_type(self.array_key(e.loc)) == "int":
+                return f"*reinterpret_cast<float*>({self.back_text(e.loc)})"
             return self.lvalue(e.loc)
+        if isinstance(e, AddrOf) and isinstance(e.loc, Elem) and is_back(e.loc.index) and e.loc.sub == 0:
+            return self.back_text(e.loc)
         if isinstance(e, AddrOf) and isinstance(e.loc, Elem):
             loc = e.loc
             if loc.sub == 0:                               # the whole element
@@ -2666,6 +2806,8 @@ class Renderer:
             return f"({ {'cvt_f': 'float', 'cvt_d': 'double', 'cvt_i': 'int'}[e.op] }){a[0]}"
         if e.op == "fctiwz":
             raise Unsupported("fctiwz outside a float->int conversion")
+        if e.op == "+" and isinstance(e.args[1], Const) and -0x8000 <= e.args[1].value < 0:
+            return f"{a[0]} - {_int_text(-e.args[1].value)}"
         if e.op == "extsb":
             return f"(signed char){a[0]}"
         if e.op == "extsh":
@@ -2841,6 +2983,8 @@ class Renderer:
             return fp
         child = next((b for b in self.l.nodes if isinstance(b, Load) and isinstance(b.loc, Field)
                       and self.rep(b.loc.base) == base and b.loc.offset == offset), None)
+        if child is not None and self.word_pointer(child):
+            return f"{self.word_pointer(child)}*"
         if child is not None:
             return f"{self.type_name(child)}*"
         for key in self.l.arrays:                          # a pointer to array elements
@@ -2886,7 +3030,7 @@ class Renderer:
         lines = []
         bases = sorted(set(self.l.nodes) | {GlobalObj(g) for g in self.l.global_objs}, key=lambda b: self.type_name(b))
         for b in bases:
-            if self.scalar_deref(b) or self.local_scalar(b) or isinstance(b, StackObj) and ("embedded", b, 0) in self.l.bound:
+            if self.scalar_deref(b) or self.word_pointer(b) or self.local_scalar(b) or isinstance(b, StackObj) and ("embedded", b, 0) in self.l.bound:
                 continue
             if isinstance(b, GlobalObj) and not self.l.nodes.get(b) and (self.array_global(b.sym) or self.code_symbol(b.sym)):
                 continue                                 # (an array or a function: no struct)
@@ -3673,6 +3817,12 @@ class Renderer:
             if isinstance(e, AddrOf):
                 return e.loc.sym if isinstance(e.loc, (GlobalObj, GlobalVar)) else self.lvalue(e.loc)
             return f"*{self.expr(e, False)}"
+        if t.text.endswith("*") and t.text.replace(" ", "") != "void*" and isinstance(e, Param) and e.reg in self.l.own \
+                and self.l.own[e.reg].text.replace(" ", "") == "void*" and e not in self.temps:
+            return f"static_cast<{t.text}>({self.expr(e)})"
+        if t.text.endswith("*") and isinstance(e, Load) and isinstance(e.loc, Elem) and is_back(e.loc.index) \
+                and self.elem_type(self.array_key(e.loc)) == "int" and e not in self.temps and t.text.replace(" ", "") != "int*":
+            return f"reinterpret_cast<{t.text}>({self.expr(e)})"
         return self.expr(e)
 
     def init_list(self, model) -> str:
@@ -3753,13 +3903,13 @@ class Renderer:
                 else:
                     target = obj.loc.sym if isinstance(obj.loc, (GlobalObj, GlobalVar)) else self.lvalue(obj.loc)
                 return f"{target}.{fn.name}({text})"
-            return f"{self.expr(obj, False)}->{fn.name}({text})"
+            return f"{self.deref(obj)}->{fn.name}({text})"
         if call.fnptr is not None:
             return f"{self.expr(call.fnptr, False)}({', '.join(self.expr(a) for a in call.args)})"
         if not call.virtual:
             return f"{call.callee}({', '.join(self.expr(a) for a in call.args)})"
         obj, rest = call.args[0], call.args[1:]
-        target = "" if isinstance(obj, Param) and self.n.member and obj.reg == "r3" else f"{self.expr(obj, False)}->"
+        target = "" if isinstance(obj, Param) and self.n.member and obj.reg == "r3" else f"{self.deref(obj)}->"
         return f"{target}{call.callee}({', '.join(self.expr(a) for a in rest)})"
 
     def call_signatures(self, virtual: bool = False) -> dict:
@@ -4021,8 +4171,10 @@ def _variants(lifted: Lifted, limit: int = 32) -> list[Variant]:
         ret = _simplify(lifted.ret)
         if isinstance(ret, Op) and ret.op in ("==", "!="):
             modes.insert(0, "bool")         # both may match; bool is the natural C++
-        if not lifted.ret_fp:
-            modes = ["void"] + modes if lifted.void_first else modes + ["void"]
+        if lifted.void_first:
+            modes = ["void"] + modes
+        elif not lifted.ret_fp:
+            modes = modes + ["void"]
     base = tuple(range(len(stores)))
     orders = [base]
     # Statement order may differ from instruction order (scheduling). Only reorder stores that
@@ -4164,7 +4316,7 @@ def render_tu(lifted: Lifted, member: bool, this_type: str, fn_name: str, chosen
         notes.append(f"class chain (RTTI, root last): {' : '.join(reversed(chain))}; fields are listed on "
                      f"{chain[0]} (they may belong to any class of the chain)")
     for b in sorted(lifted.nodes, key=lambda b: r.type_name(b)):
-        if r.scalar_deref(b) or (member and b == this) or r.bound_class(b) or r.local_scalar(b):
+        if r.scalar_deref(b) or r.word_pointer(b) or (member and b == this) or r.bound_class(b) or r.local_scalar(b):
             continue
         if isinstance(b, StackObj) and ("embedded", b, 0) in lifted.bound:
             continue
@@ -4206,7 +4358,9 @@ def render_tu(lifted: Lifted, member: bool, this_type: str, fn_name: str, chosen
         held = next((b for b in lifted.nodes if isinstance(b, Load) and b.loc == GlobalVar(sym)), None)
         wanted = next((t for e, t in lifted.expected.items() if isinstance(e, Load) and e.loc == GlobalVar(sym)
                        and t.endswith("*") and ctype in ("int", "unsigned int")), None)     # passed as a pointer
-        out.append(f"extern {r.type_name(held) + '*' if held is not None else wanted or ctype} {sym};")
+        via = None if held is not None else next((r.via_pointer_type(k[0]) for k in lifted.arrays if k[2] and isinstance(k[0], Load)
+                                                  and k[0].loc == GlobalVar(sym)), None)       # a pointer to elements
+        out.append(f"extern {r.type_name(held) + '*' if held is not None else via or wanted or ctype} {sym};")
     for callee, (ret, params) in sorted(r.call_signatures().items()):
         proto = PROTOTYPES.get(callee)
         if proto is not None and (len(proto[1]) == len(params) or proto[1][-1] == "..." and params[-1:] == ["..."]) \

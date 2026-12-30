@@ -254,10 +254,13 @@ class Unit:
         self.structs[name] = merge_layouts(old, layout, name) if old is not None else layout
         sizes[name] = self.structs[name].sizeof()
 
-    def _sink_to_bases(self) -> None:
+    def _sink_to_bases(self, written: dict | None = None) -> None:
         """The fields, vtable pointer and virtual slots of a derived struct move to the root of
-        its chain (all bases at offset 0, so every offset stays)."""
+        its chain (all bases at offset 0, so every offset stays). `written`: the source's own
+        structs, which stay as they are (their virtuals follow the base's)."""
         for name, s in self.structs.items():
+            if written and isinstance(s, Layout) and s == written.get(name):
+                continue
             if isinstance(s, Layout) and s.start:     # its own members: its base must end before them
                 b = self.structs.get(s.base)
                 end = b.sizeof() if isinstance(b, Layout) else s.start
@@ -443,7 +446,8 @@ class Paste:
 
     def add(self, draft: str, address: int) -> "Paste":
         """A copy with one draft merged in (Conflict if it cannot go in)."""
-        d = Unit().add(draft, address)
+        d = Unit().add(self._own_types(draft), address)
+        self._own_names(d)
         out = copy.copy(self)                       # (the probe and the source are shared)
         out.unit, out.placed, out.moved = copy.deepcopy(self.unit), list(self.placed), set(self.moved)
         u, at = out.unit, self.point(address)
@@ -494,8 +498,41 @@ class Paste:
                 raise Conflict(f"{key} declared twice: {other} / {text}")
             decls.append(text)
         out.placed += [(at, address, decls, out._as_declared(f)) for _, f in d.functions]
-        u._sink_to_bases()
+        u._sink_to_bases(self.original)
         return out
+
+    def _own_types(self, draft: str) -> str:
+        """The draft with the placeholder class of a global the source or a header declares
+        replaced by the class declared there (`extern Entry* g;` for `extern Unk_g_elem* g;`)."""
+        for placeholder, stars, name in re.findall(r"^extern (Unk\w+)(\**) (\w+)(?:\[\w*\])?;", draft, re.M):
+            real = re.search(rf"^\s*extern (?:struct |class )?([A-Za-z_]\w*)\s*{re.escape(stars)}\s*{name}\s*(?:\[\w*\]\s*)?;",
+                             self.preprocessed, re.M)
+            if real and real[1] != placeholder and real[1] not in _TYPE_WORDS and not re.search(rf"\b{real[1]}\b", draft):
+                draft = re.sub(rf"\b{placeholder}\b", real[1], draft)
+        return draft
+
+    def _own_names(self, d: Unit) -> None:
+        """Fields the source's structs have under another name: that name (same offset and type)."""
+        for name, s in d.structs.items():
+            have = self.original.get(name)
+            if not isinstance(s, Layout) or not isinstance(have, Layout):
+                continue
+            for off, (text, size) in list(s.fields.items()):
+                other = have.fields.get(off)
+                m, o = _FIELD.match(text), _FIELD.match(other[0]) if other and other[1] == size else None
+                if m and o and m["name"] != o["name"] and text.replace(m["name"], o["name"]) == other[0] \
+                        and self._rename_field(d, s, m["name"], o["name"]):
+                    s.fields[off] = other
+
+    @staticmethod
+    def _rename_field(d: Unit, s: Layout, old: str, new: str) -> bool:
+        """`old` of the draft's struct `s` written as `new` in its functions; False when the text
+        cannot tell it from another struct's field or a local of that name."""
+        if any(isinstance(x, Layout) and x is not s and any((m := _FIELD.match(t)) and m["name"] == old for t, _ in x.fields.values())
+               for x in d.structs.values()) or any(re.search(rf"^\s+[\w:]+[\w:*& ]* \**{old}( =|;)", f, re.M) for _, f in d.functions):
+            return False
+        d.functions = [(k, re.sub(rf"\b{old}\b", lambda _: new, f)) for k, f in d.functions]
+        return True
 
     def _as_declared(self, function: str) -> str:
         """A member function of a class the source or a header defines, with the head that class
@@ -517,6 +554,29 @@ class Paste:
             body = re.sub(r"^(\s*)return (.+);$", r"\1\2;", body, flags=re.M)
         return head + body
 
+    def named_at(self, cls: str, off: int, size: int) -> str | None:
+        """The member of `cls` (an array's element: `row[1][2]`) that is exactly `size` bytes at `off`."""
+        values = getattr(self.probe, "__self__", None)
+        text = _class_body(self.preprocessed, cls)
+        if values is None or text is None:
+            return None
+        names = [n for n in dict.fromkeys(re.findall(r"\b([A-Za-z_]\w*)\s*(?:\[[^\]]*\]\s*)*;", text)) if not re.match(r"_*pad", n)]
+        at = f"(({cls}*)0)->"
+        got = values.values([e for n in names for e in (f"(int)&{at}{n}", f"(int)sizeof({at}{n})", f"(int)sizeof({at}{n}[0])",
+                                                        f"(int)sizeof({at}{n}[0][0])")])
+        for i, n in enumerate(names):
+            start, whole, one, two = got[4 * i:4 * i + 4]
+            if start is None or whole is None or not start <= off < start + whole:
+                continue
+            inside = off - start
+            if whole == size and not inside:
+                return n
+            if one == size and inside % size == 0:
+                return f"{n}[{inside // size}]"
+            if one and two == size and inside % size == 0:
+                return f"{n}[{inside // one}][{inside % one // size}]"
+        return None
+
     def _check_fields(self, name: str, s: Layout, d: Unit) -> None:
         """The draft's fields of a struct it does not define must be members at those offsets
         (asked through the draft's most derived class: a header may hold them lower down)."""
@@ -525,6 +585,9 @@ class Paste:
             via = child
         want = {_FIELD.match(text)["name"]: off for off, (text, _) in s.fields.items()}
         got = self.probe(via, list(want))
+        for n, off in want.items():                  # the class names that offset itself: its name
+            if got.get(n) is None and (real := self.named_at(via, off, s.fields[off][1])) and self._rename_field(d, s, n, real):
+                got[n] = off
         lost = sorted((off, s.fields[off]) for n, off in want.items() if got.get(n) is None)
         missing = [f"+0x{off:X} {text.rstrip(';')}" for off, (text, _) in lost]
         if missing:
@@ -573,11 +636,24 @@ class Paste:
         return "\n".join(out).rstrip() + "\n"
 
 
+def _class_body(text: str, cls: str) -> str | None:
+    """The text between the braces of `cls`'s definition."""
+    m = re.search(rf"\b(?:class|struct)\s+{re.escape(cls.split('::')[-1])}\b[^;{{()]*\{{", text)
+    if m is None:
+        return None
+    depth, i = 1, m.end()
+    while depth and i < len(text):
+        depth += {"{": 1, "}": -1}.get(text[i], 0)
+        i += 1
+    return text[m.end():i - 1]
+
+
 def grow_class(text: str, cls: str, fields: list, methods: list, pads: dict) -> str | None:
     """`text` (a header) with `cls`'s missing members added without changing its layout:
     each field (offset, size, member text) split out of the padding array that covers it
     (`pads`: array name -> (offset, size) in cls, from a probe), each method declared before
-    the class body closes. None when a field falls outside the class's own padding."""
+    the class body closes. A field
+    outside the class's own padding is left out; None when nothing can be added."""
     m = re.search(rf"\b(?:class|struct)\s+{re.escape(cls.split('::')[-1])}\b[^;{{()]*\{{", text)
     if m is None:
         return None
@@ -591,7 +667,7 @@ def grow_class(text: str, cls: str, fields: list, methods: list, pads: dict) -> 
     for off, size, member in sorted(fields):
         pad = next((n for n, (p, n_bytes) in pads.items() if p <= off and off + size <= p + n_bytes), None)
         if pad is None:
-            return None
+            continue                                         # (the drafts that need it stay out)
         by_pad[pad].append((off, size, member))
     for pad, inside in by_pad.items():
         line = re.search(rf"^([ \t]*)(?:unsigned )?char\s+{re.escape(pad)}\s*\[[^\]]+\];[^\n]*$", body, re.M)
@@ -609,6 +685,8 @@ def grow_class(text: str, cls: str, fields: list, methods: list, pads: dict) -> 
         if cur < start + total:
             out.append(f"{indent}char pad{cur:X}[0x{start + total - cur:X}];")
         body = body[:line.start()] + "\n".join(out) + body[line.end():]
+    if not by_pad and not methods:
+        return None
     if methods:
         indent = re.search(r"^([ \t]+)\S", body, re.M)
         indent = indent[1] if indent else "    "

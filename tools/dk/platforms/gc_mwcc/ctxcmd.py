@@ -153,7 +153,17 @@ def run(cfg: Config, args: argparse.Namespace) -> int:
     print(f"callers ({len(callers)}): {', '.join(callers[:20])}{' …' if len(callers) > 20 else ''}")
     print("\n## asm\n" + fn.text)
 
-    if not args.no_m2c:
+    typed = None
+    if not args.no_gen:
+        from .gencmd import closest_draft
+        try:
+            typed = closest_draft(cfg, sym.name)
+        except Exception as e:              # noqa: BLE001 (a draft is a help, never a reason to fail)
+            print(f"\n## typed draft\n(none: {type(e).__name__}: {e})")
+        if typed is not None:
+            print(f"\n## typed draft (dk gen, {typed[1]}; layouts are read from the code, names are placeholders, "
+                  f"dropped arguments are possible)\n{typed[0]}")
+    if not args.no_m2c and typed is None:
         m2c = cfg.root / opts.get("m2c", ".venv/bin/m2c")
         if not m2c.is_file():
             print("\n## m2c\n(m2c not installed: run ./dk setup)")
@@ -172,7 +182,8 @@ def run(cfg: Config, args: argparse.Namespace) -> int:
 def _configure(p: argparse.ArgumentParser) -> None:
     p.add_argument("names", nargs="+", metavar="[UNIT] FUNCTION",
                    help="function symbol name (from symbols.txt), optionally after its unit (checked, then ignored)")
-    p.add_argument("--no-m2c", action="store_true", help="skip the m2c draft")
+    p.add_argument("--no-m2c", action="store_true", help="skip the m2c draft (shown when there is no typed draft)")
+    p.add_argument("--no-gen", action="store_true", help="skip the typed draft of dk gen")
 
 
 COMMAND = Command("ctx", "matching", "context pack for one function: unit, class slot, calls, callers, asm, m2c", run, _configure)

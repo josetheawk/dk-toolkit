@@ -11,6 +11,7 @@ units, the template unit's from dk.toml [platform.gen]); `dk check` still judges
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import os
 import re
@@ -34,10 +35,12 @@ from .ctxcmd import class_slots
 from .dol import Dol
 from .dtk_symbols import is_auto_name, read_symbols, read_units
 from .elf import Elf
+from .linkproof import sda_bases
 from .matching import MatchError, compile_command, load_objdiff_units, resolve_unit, retarget
 
 MAX_INSNS = 16
 LITERAL_SECTIONS = (".sdata2", ".rodata")
+ALIASED_SECTIONS = (".sdata2", ".rodata", ".sdata", ".data")
 
 
 @dataclass
@@ -57,6 +60,49 @@ class Result:
     alternatives: list = field(default_factory=list)    # standalone TUs of the other exact variants
 
 
+_QUOTED = re.compile(r'"(@\d+)"(?=(?:\+\w+)?@(ha|l|sda21)\b)')
+_WORD = re.compile(r"^/\* [0-9A-F]{8} [0-9A-F]{8}  ((?:[0-9A-F]{2} ){4})\*/")
+
+
+def alias_text(text: str, named: dict, bases: dict[int, int]) -> str:
+    """`text` with each "@N"@rel operand written lbl_<ADDR>, where exactly one object called @N is the one
+    this function addresses. Low halves and small-data offsets are read from the instruction words; the
+    high half of an address alone is not enough, so a name's references in one function decide together."""
+    lines = text.splitlines()
+    fits: dict[str, set] = {}
+    for line in lines:
+        m, w = _QUOTED.search(line), _WORD.match(line.strip())
+        if not m or not w or "+" in line[m.end():m.end() + 1]:
+            continue
+        word = int(w[1].replace(" ", ""), 16)
+        low, base = word & 0xFFFF, bases.get(word >> 16 & 31)
+        signed = low - 0x10000 if low & 0x8000 else low
+        if m[2] == "sda21":
+            ok = {s.address for s in named.get(m[1], ()) if base is not None and s.address == base + signed}
+        elif m[2] == "l":
+            ok = {s.address for s in named.get(m[1], ()) if s.address & 0xFFFF == low}
+        else:
+            ok = {s.address for s in named.get(m[1], ()) if (s.address + 0x8000) >> 16 == low}
+        fits[m[1]] = fits[m[1]] & ok if m[1] in fits else ok
+
+    def name(m) -> str:
+        found = fits.get(m[1], ())
+        return f"lbl_{next(iter(found)):08X}" if len(found) == 1 else m[0]
+    return "\n".join(_QUOTED.sub(name, line) for line in lines)
+
+
+_ALIAS = re.compile(r"\blbl_[0-9A-F]{8}\b")
+_ESCAPES = {7: "\\a", 8: "\\b", 9: "\\t", 10: "\\n", 11: "\\v", 12: "\\f", 13: "\\r", 34: '\\"', 92: "\\\\"}
+
+
+def c_string(raw: bytes) -> str | None:
+    """`raw` as one C string literal, when it is text with a single NUL at its end (then zero padding)."""
+    text = raw.rstrip(b"\0")
+    if not text or len(text) == len(raw) or b"\0" in text or not all(32 <= b < 127 or b in _ESCAPES for b in text):
+        return None
+    return '"' + "".join(_ESCAPES.get(b, chr(b)) for b in text) + '"'
+
+
 class Context:
     """Everything one run needs, loaded once."""
 
@@ -68,6 +114,8 @@ class Context:
         self.by_address = {s.address: s for s in self.symbols if s.type == "function"}
         self.dol = Dol.parse(cfg.original.read_bytes())
         self.entries = {n: e for n, e in asmindex.index(asmindex.current_asm_files(cfg)).items() if e.kind == "fn"}
+        self.aliases: dict[str, str | None] = {}         # lbl_<ADDR> of a compiler-named object -> its C string
+        self.name_literals()
         self.splits = read_units(cfg.root / opts["splits"])
         units = [u for u in _objdiff_units(cfg) if u.get("base_path")]
         self.objdiff = {u["metadata"]["source_path"].removeprefix(opts.get("src", "src") + "/"): u for u in units}
@@ -88,6 +136,45 @@ class Context:
         self.rtti_missing = not rtti.is_file()           # (class drafts need it: dk analyze rtti writes it)
         self.class_records = json.loads(rtti.read_text()) if rtti.is_file() else []
         self.classes = {c["name"]: c for c in self.class_records}
+
+    def name_literals(self) -> None:
+        """An unstripped binary keeps the compiler's own names for pooled data ("@500"@ha), and every unit
+        reuses them. Each reference gets the unique auto name of the object it addresses, told from the
+        linked instruction itself, so the lifter and the comparison read it as they do lbl_<ADDR>. A
+        reference that fits no object, or more than one, keeps its name (and is refused)."""
+        named: dict[str, list] = {}
+        for s in self.symbols:
+            if s.name.startswith("@") and s.section in ALIASED_SECTIONS:
+                named.setdefault(s.name, []).append(s)
+        start = self.by_name.get("__init_registers")
+        found = sda_bases(self.dol.read, start.address) if named and start else None
+        bases = {13: found[0], 2: found[1]} if found else {}
+        for entry in self.entries.values() if named else ():
+            if '"@' in entry.text:
+                entry.text = alias_text(entry.text, named, bases)
+        for objects in named.values():
+            for s in objects:
+                alias = f"lbl_{s.address:08X}"
+                self.by_name.setdefault(alias, dataclasses.replace(s, name=alias))
+                self.aliases[alias] = c_string(self.dol.read(s.address, s.size)) if s.size else None
+
+    def write_strings(self, source: str) -> str:
+        """A draft's pooled strings written as string literals: the compiler named them, no source did."""
+        for alias in sorted(set(_ALIAS.findall(source)) & self.aliases.keys()):
+            text = self.aliases[alias]
+            if text is None:
+                continue
+            source = re.sub(rf"^(?:extern [^\n]*\b{alias}\b[^\n]*;|struct Unk{alias[4:]};)\n", "", source, flags=re.M)
+            source = re.sub(rf"&?\b{alias}\b", lambda _: text, source)
+            # what takes the string as an unknown pointer takes a string
+            for callee, before in re.findall(rf"\b(\w+)\(((?:[^()\";]*,\s*)?){re.escape(text)}", source):
+                n = before.count(",")
+                source = re.sub(rf"^(extern [^\n(]*\b{callee}\()((?:[^,()]*,\s*){{{n}}})void\*", r"\1\2const char*", source, flags=re.M)
+        return source
+
+    def unwritable(self, source: str) -> str | None:
+        """A compiler-named object the draft still names: no source can declare it."""
+        return next((a for a in _ALIAS.findall(source) if a in self.aliases), None)
 
     def vsignature(self, owner: str | None):
         """slot -> parameter counts of what `owner`'s primary vtable holds there."""
@@ -166,7 +253,8 @@ class Context:
 
     def literal(self, sym: str, size: int, offset: int = 0) -> bytes | None:
         s = self.by_name.get(sym)
-        if s is None or s.section not in LITERAL_SECTIONS or not (is_auto_name(sym) or sym.startswith("@")):
+        if s is None or not (s.section in LITERAL_SECTIONS or self.aliases.get(sym)) \
+                or not (is_auto_name(sym) or sym.startswith("@")):
             return None
         try:
             return self.dol.read(s.address + offset, size)
@@ -175,7 +263,8 @@ class Context:
 
     def literal_info(self, sym: str) -> tuple[str, int] | None:
         s = self.by_name.get(sym)
-        if s is None or s.section not in LITERAL_SECTIONS or not (is_auto_name(sym) or sym.startswith("@")):
+        if s is None or not (s.section in LITERAL_SECTIONS or self.aliases.get(sym)) \
+                or not (is_auto_name(sym) or sym.startswith("@")):
             return None
         return s.section, s.size
 
@@ -219,11 +308,13 @@ class Context:
         if not sites:
             return None
         for after in sites:
+            live = {"r3", "f1"}                     # the result registers nothing has overwritten yet
             for insn in after:
                 reads, writes = gen._reads_writes(insn, None)
-                if "r3" in reads or "f1" in reads:
+                if live & set(reads):
                     return True
-                if "r3" in writes or insn.op in ("bl", "b", "blr", "bctrl") or insn.op.startswith("b"):
+                live -= set(writes)
+                if not live or insn.op in ("bl", "b", "blr", "bctrl") or insn.op.startswith("b"):
                     break
         return False
 
@@ -301,6 +392,7 @@ def _compile(ctx: Context, command: str, source: str, work: Path, stem: str, inc
     """(object, "") or (None, the first error). `include_dir`: where the real source sits (its
     quoted includes); `preprocess`: (the preprocessed text, "") instead of an object."""
     src = work / f"{stem}.cpp"
+    source = ctx.write_strings(source)
     src.write_text(source)
     args = retarget(command, work)
     i = args.index("-c")
@@ -338,6 +430,13 @@ def solve(ctx: Context, name: str, work: Path) -> Result:
     if name.startswith("__sinit_") and result.status not in ("exact", "skipped"):
         # the compiler writes a static initializer from the unit's global definitions
         result.status, result.detail = "skipped", f"a static initializer: define the unit's globals ({result.detail})"
+    if not result.source and not result.standalone:
+        return result
+    result.source, result.standalone = ctx.write_strings(result.source), ctx.write_strings(result.standalone)
+    result.alternatives = [ctx.write_strings(a) for a in result.alternatives]
+    left = ctx.unwritable(result.standalone or result.source)
+    if left and result.status == "exact":
+        result.status, result.detail = "unsupported", f"uses compiler-named data that is not a string ({left})"
     return result
 
 
@@ -417,14 +516,16 @@ def _solve_models(ctx: Context, name: str, sym, insns, command: str, work: Path,
         return result
     if draft is not None:
         return _verify_class_draft(ctx, command, insns, draft, work, result)
-    own = _demangled(name)
-    if own is not None and own.params:
+    own, typed = _demangled(name), None
+    if own is not None and (own.params or _cxx_free(name) is not None):
         # the parameter types of the mangled name first: the draft then has the function's own
         # symbol, and its class pointers bound to their classes (as the unit's headers have them)
         typed = _solve_lifted(ctx, name, sym, insns, command, work, Result(name, sym.address, "unsupported"),
                               ctx.caller_args, own=own)
         if typed.status == "exact":
             return typed
+        if _cxx_free(name) is not None:     # a free C++ function has only the typed draft: its reason, not a
+            return typed                    # refusal of the untyped one
     first = _solve_lifted(ctx, name, sym, insns, command, work, Result(name, sym.address, "unsupported"), ctx.caller_args)
     if first.status == "exact":
         return first
@@ -439,6 +540,8 @@ def _solve_models(ctx: Context, name: str, sym, insns, command: str, work: Path,
                               ctx.caller_args, tight=True)
         if tight.status == "exact":
             return tight
+    if typed is not None and typed.status == "differs" and typed.source:
+        return typed                        # neither is exact: the one with the real parameter types is the start
     return first
 
 
@@ -517,10 +620,11 @@ def _solve_lifted(ctx: Context, name: str, sym, insns, command: str, work: Path,
             if sized == lifted.locals:
                 raise gen.Unsupported("no smaller local layout")
             lifted.locals = sized
-        member = not static_in and (gen.Param("r3") in lifted.nodes or (known_class and "r3" not in lifted.int_params))
+        c_name = dm is None and not is_auto_name(name)              # a real C name: never a method
+        member = not static_in and free is None and not c_name and (gen.Param("r3") in lifted.nodes or (known_class and "r3" not in lifted.int_params))
         # a member call on this names this's class: the scratch class must carry that name
         this_q = None if static_in else lifted.bound.get(("this",)) or lifted.bound.get(gen.Param("r3"))
-        if this_q and not known_class and gen.Param("r3") not in lifted.receivers and not lifted.nodes.get(gen.Param("r3")) \
+        if this_q and c_name or this_q and not known_class and gen.Param("r3") not in lifted.receivers and not lifted.nodes.get(gen.Param("r3")) \
                 and not lifted.vptrs.get(gen.Param("r3")):
             this_q, member = None, False          # only passed on as a class pointer: a parameter, not this
         chain = None                              # [base, ..., this_type]: inherited methods called on this
@@ -546,6 +650,8 @@ def _solve_lifted(ctx: Context, name: str, sym, insns, command: str, work: Path,
         used = ctx.result_used(name)
         if used is not None and gen.return_value(lifted) is not None:
             lifted.void_first = not used          # the callers say whether a value comes back
+        elif used is None and (own is None or own.quals) and any(st.value == gen.return_value(lifted) for st in lifted.stores):
+            lifted.void_first = True              # nothing says so, and it was just stored: a leftover register
         sizes = _global_sizes(ctx, lifted)
         # a variant that cannot be written down (e.g. returning a branch-local value) is skipped
         chosen, first_error = [], None
@@ -557,6 +663,8 @@ def _solve_lifted(ctx: Context, name: str, sym, insns, command: str, work: Path,
                 first_error = first_error or e
         if not chosen:
             raise first_error or gen.Unsupported("no variant can be written")
+        if lifted.void_first:                     # void is preferred over every returning variant, not per order
+            chosen.sort(key=lambda v: v.ret_mode != "void")
         source, _ = render(lifted, member, verify_type, "v", chosen, sizes, chain=chain, cxx_free=free is not None)
     except gen.Unsupported as e:
         result.detail = str(e)
@@ -634,6 +742,10 @@ def _solve_lifted(ctx: Context, name: str, sym, insns, command: str, work: Path,
             result.closest = f"{best[0]}/{len(insns)} instructions match, then: {best[2]}"
         except gen.Unsupported:
             result.source = ""
+        try:                                    # (--merge --near: a start for close)
+            result.standalone, _ = render(lifted, member, this_type, method, [best[1]], sizes, standalone=True, chain=chain, cxx_free=free is not None)
+        except gen.Unsupported:
+            pass
     return result
 
 
@@ -849,6 +961,20 @@ def solve_many(ctx: Context, names: list[str], jobs: int, asm: bool = False) -> 
         shutil.rmtree(work, ignore_errors=True)
 
 
+def closest_draft(cfg: Config, name: str, max_insns: int = 400) -> tuple[str, str] | None:
+    """(C++ text, how good it is) of the best draft of one function, exact or not: typed fields, classes,
+    members and calls from the binary, a start for hand work. None when the lifter refuses it."""
+    ctx = Context(cfg)
+    ctx.max_insns = max_insns
+    root = cfg.root / "build" / "dk" / "gen"
+    root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        r = solve(ctx, name, Path(tmp))
+    if not r.source:
+        return None
+    return r.source.strip(), "exact alone" if r.status == "exact" else r.closest
+
+
 def format_draft(r: Result) -> str:
     if r.status != "exact":
         lines = [f"// dk gen: UNVERIFIED draft for {r.name} (closest variant, NOT exact: {r.closest})",
@@ -911,6 +1037,9 @@ def run(cfg: Config, args: argparse.Namespace) -> int:
     if args.merge:
         if not args.unit or args.asm:
             print("error: --merge needs --unit (and no --asm)")
+            return USAGE
+        if args.near and not args.into:
+            print("error: --near needs --into: a draft that is not exact never goes into the unit's own source")
             return USAGE
         return _merge(ctx, args, results, unit)
     for r in results:
@@ -1072,7 +1201,9 @@ def _merge(ctx: Context, args: argparse.Namespace, results: list[Result], unit: 
     # unit with initialized globals already emits it), so its draft is only shown
     sinits = [r for r in results if r.status == "exact" and r.name.startswith("__sinit_") and start_source is None]
     results = [r for r in results if not r.name.startswith("__sinit_")]
-    drafts = sorted((r for r in results if r.status == "exact" and r.standalone), key=lambda r: r.address)
+    near_too = getattr(args, "near", False)
+    drafts = sorted((r for r in results if r.standalone and (r.status == "exact" or near_too and r.status == "differs")),
+                    key=lambda r: r.address)
     for r in sinits:
         print(f"  left out {r.name}: compiler-generated (write the globals it initializes, see the draft: ./dk gen {r.name})")
     if not drafts:
@@ -1093,14 +1224,23 @@ def _merge(ctx: Context, args: argparse.Namespace, results: list[Result], unit: 
         if isinstance(first, int):
             return first
         best = first
-        base, plan = _grow_headers(ctx, path, first.missing, first.probe)
-        if plan:
-            for rel, text in plan.items():
+        last, wider, base = first, source, {}
+        for _ in range(3):                          # methods first; then the fields their bodies use
+            seen, plan, text = _grow_headers(ctx, path, last.missing, last.probe, wider, overlay)
+            if not plan and text == wider:
+                break
+            wider = text
+            for rel, new in plan.items():
+                base.setdefault(rel, seen[rel])
                 (overlay / rel).parent.mkdir(parents=True, exist_ok=True)
-                (overlay / rel).write_text(text)
-            second = _paste_attempt(ctx, args, unit, command, source, drafts, work, overlay)
-            if not isinstance(second, int) and len(second.put) > len(first.put):
-                best, grown = second, plan
+                (overlay / rel).write_text(new)
+            last = _paste_attempt(ctx, args, unit, command, wider, drafts, work, overlay)
+            if isinstance(last, int):
+                break
+            if len(last.put) > len(best.put):
+                best, grown = last, {rel: (overlay / rel).read_text() for rel in base}
+            elif not best.put:
+                best = dataclasses.replace(best, dropped=last.dropped)      # the reason left after growing
         if best.put:
             if out == path and start_source is None and (path.read_text() if path.is_file() else "") != source:
                 print(f"error: {ctx.cfg.rel(path)} changed while merging: run again")
@@ -1119,13 +1259,15 @@ def _merge(ctx: Context, args: argparse.Namespace, results: list[Result], unit: 
             out.write_text(best.text)
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    print(f"{ctx.cfg.rel(out)}: merged {len(best.put)}/{len(best.ok)} exact drafts into {ctx.cfg.rel(path)}, each exact "
-          f"in the merged unit (no function scores lower)")
+    inexact = sum(r.status == "differs" for r, _ in best.put)
+    print(f"{ctx.cfg.rel(out)}: merged {len(best.put)}/{len(best.ok)} {'' if near_too else 'exact '}drafts into {ctx.cfg.rel(path)}, "
+          + (f"{inexact} of them NOT exact (starts for ./dk close --source)" if inexact else "each exact in the merged unit")
+          + " (no function scores lower)")
     for rel in grown:
         where = f"{ctx.cfg.rel(out)}.include/{rel}" if args.into else f"include/{rel}"
         print(f"  grew {where}: members the drafts need, inside its padding (layout unchanged)")
     for r, _ in best.put:
-        print(f"  put in {r.name}")
+        print(f"  put in {r.name}" + (f" (not exact: {r.closest})" if r.status == "differs" else ""))
     for name, why in best.dropped:
         print(f"  left out {name}: {why}")
     if best.put and not args.into:
@@ -1176,10 +1318,12 @@ def _paste_attempt(ctx: Context, args: argparse.Namespace, unit: dict, command: 
         sym = _symbol_in(obj, ctx, r)
         if sym is None:
             return r, None, "its function is not found under its own name"
+        if r.status == "differs" and sym != r.name and not is_auto_name(r.name):
+            return r, None, f"it is {sym} here: its types are not the mangled name's"
         if sym in have or r.name in have:
             return r, None, "already in the source"
         diff = gen.compare(gen.parse(ctx.entries[r.name].text), obj, sym, ctx.literal, r.renames or None, ctx.literal_info)
-        return r, sym, diff
+        return r, sym, None if r.status == "differs" else diff       # (a near miss: --near)
     with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
         checked = list(pool.map(alone, drafts))
     ok = []
@@ -1205,7 +1349,7 @@ def _paste_attempt(ctx: Context, args: argparse.Namespace, unit: dict, command: 
         for r, sym in put:
             sym = r.name if r.name in defined else sym      # (a head the header declares names it fully)
             diff = gen.compare(gen.parse(ctx.entries[r.name].text), obj, sym, ctx.literal, r.renames or None, ctx.literal_info)
-            if diff:
+            if diff and r.status != "differs":
                 fails[r.name] = f"not exact once merged: {diff}"
         after = {f.name: f.percent for f in score(ctx.cfg, unit["name"], target, obj_path).functions}
         lower = [f"{f} {p:.1f}% -> {after.get(f, 0.0):.1f}%" for f, p in before.items() if after.get(f, 0.0) < p]
@@ -1256,10 +1400,11 @@ def _paste_attempt(ctx: Context, args: argparse.Namespace, unit: dict, command: 
     return _Pasted(ok, put, dropped, missing, text, probe)
 
 
-def _grow_headers(ctx: Context, unit_source: Path, missing: list, probe) -> tuple[dict, dict]:
-    """(include path -> its text now, include path -> its new text) for the unit's own headers
-    (same stem as its source), with the members the drafts lacked added inside the class's
-    padding (genmerge.grow_class)."""
+def _grow_headers(ctx: Context, unit_source: Path, missing: list, probe, source: str = "",
+                  overlay: Path | None = None) -> tuple[dict, dict, str]:
+    """(include path -> its text now, include path -> its new text, the source) for the unit's own
+    headers (same stem as its source) and the classes its source defines, with the members the
+    drafts lacked added inside the class's padding (genmerge.grow_class)."""
     wanted: dict = {}                           # class -> (fields by offset, methods)
     for m in missing:
         fields, methods = wanted.setdefault(m.cls, ({}, []))
@@ -1270,19 +1415,25 @@ def _grow_headers(ctx: Context, unit_source: Path, missing: list, probe) -> tupl
     base, plan = {}, {}
     for cls, (fields, methods) in wanted.items():
         rel = headers.get(cls.split("::")[-1])
-        if rel is None or Path(rel).stem != unit_source.stem:
+        if re.search(rf"^(?:class|struct)\s+{re.escape(cls.split('::')[-1])}\b[^;{{()]*\{{", source, re.M):
+            rel, text = None, source                # the source's own class
+        elif rel is None or Path(rel).stem != unit_source.stem:
             continue                                # not this unit's header: the reason stays
-        base.setdefault(rel, (ctx.cfg.root / "include" / rel).read_text())
-        text = plan.get(rel, base[rel])
+        else:
+            base.setdefault(rel, (ctx.cfg.root / "include" / rel).read_text())
+            earlier = overlay / rel if overlay is not None else None         # (as an earlier round grew it)
+            text = plan.get(rel) or (earlier.read_text() if earlier is not None and earlier.is_file() else base[rel])
         body = re.search(rf"\b(?:class|struct)\s+{re.escape(cls.split('::')[-1])}\b[^;{{()]*\{{(.*?)^\}};", text, re.S | re.M)
         names = re.findall(r"\bchar\s+(\w+)\s*\[", body[1]) if body else []
         values = probe.values([f"(int)&(({cls}*)0)->{n}" for n in names] + [f"(int)sizeof((({cls}*)0)->{n})" for n in names])
         pads = {n: (values[i], values[len(names) + i]) for i, n in enumerate(names)
                 if values[i] is not None and values[len(names) + i] is not None}
         grown = genmerge.grow_class(text, cls, list(fields.values()), methods, pads)
-        if grown is not None:
+        if grown is not None and rel is None:
+            source = grown
+        elif grown is not None:
             plan[rel] = grown
-    return base, plan
+    return base, plan, source
 
 
 def _class_headers_named(ctx: Context, names: set) -> dict[str, str]:
@@ -1639,6 +1790,8 @@ def _configure(p: argparse.ArgumentParser) -> None:
                    help="survey: also print each result with this status")
     p.add_argument("--jobs", type=int, default=0, help="parallel compiles (default: dk.toml [platform] jobs, DK_JOBS, "
                                                        "else the idle cores)")
+    p.add_argument("--near", action="store_true",
+                   help="with --merge --into: also the closest drafts that are not exact (a start for close --source)")
     p.add_argument("--unverified", action="store_true",
                    help="also print the closest NOT-exact draft of a function that lifts but does not match")
     p.add_argument("--asm", action="store_true",

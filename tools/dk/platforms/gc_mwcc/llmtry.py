@@ -1258,7 +1258,11 @@ def run_name(args, prefix: str) -> str:
 def run_one(cfg: Config, args: argparse.Namespace) -> int:
     st = settings_from(args)
     try:
-        unit, source, src, span, locate, ctx = prepare(cfg, args.unit, args.function, trim=not args.full_decls,
+        if getattr(args, "source", None) and args.apply:
+            print("error: --source is a private copy: take the result with --out, not --apply")
+            return USAGE
+        start_text = Path(args.source).read_text() if getattr(args, "source", None) else None
+        unit, source, src, span, locate, ctx = prepare(cfg, args.unit, args.function, start_text, trim=not args.full_decls,
                                                        clean=not args.raw_draft, version=st.prompt,
                                                        retrieval=retrieval_for(cfg, st), examples=st.examples,
                                                        rich=st.context == "rich")
@@ -1400,6 +1404,8 @@ def _configure_try(p: argparse.ArgumentParser) -> None:
     _model_args(p)
     p.set_defaults(repair=True, rank="shape")
     p.add_argument("--apply", action="store_true", help="write an exact variant the judge accepts (no device)")
+    p.add_argument("--source", metavar="FILE", help="start from this copy of the unit's source, e.g. one `gen --unit U --merge --near "
+                   "--into FILE` wrote: the typed structs and the closest draft are then in the prompt (not with --apply: use --out)")
     p.add_argument("--out", default="", help="write the best compiling variant's whole unit source here (even "
                    "below the start: a starting point for `dk close --source`)")
 
