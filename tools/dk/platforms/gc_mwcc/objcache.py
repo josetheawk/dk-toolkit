@@ -154,7 +154,7 @@ def lookup(cfg: Config, key: str, out_dir: Path) -> tuple[bool, str] | None:
 
 
 def save(cfg: Config, key: str, out_dir: Path, ok: bool, output: str) -> None:
-    if _disabled:
+    if _disabled or (not ok and "Usage Error" in output):   # a bad command line (a path with `=`) says nothing of the source
         return
     entry = _entry(cfg, key)
     tmp = entry.parent / f".{key}.{os.getpid()}.{threading.get_ident()}"

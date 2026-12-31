@@ -70,6 +70,23 @@ class RenderTest(unittest.TestCase):
         self.assertTrue(lines[-1].strip().startswith("# lib/snd/a.cpp"))
 
 
+class MixedTest(unittest.TestCase):
+    def test_a_function_raised_while_others_break_is_listed(self):
+        base = unit_score(100.0, 40.0)
+        s = sweep(base, ("GC/1.3", "c++", unit_score(90.0, 99.0)))
+        self.assertEqual(cs.render([s])[1], 0)
+        self.assertEqual(len(cs.mixed([s])), 1)
+        self.assertIn("breaks 1, raises f1 +59.0", cs.mixed([s])[0])
+        self.assertEqual(cs.mixed([sweep(base, ("GC/1.3", "c++", unit_score(100.0, 99.0)))]), [])      # that is a GAIN
+        self.assertEqual(cs.mixed([sweep(base, ("GC/1.3", "c++", unit_score(90.0, 40.2)))]), [])
+
+    def test_the_inline_mode_is_in_the_flags_line(self):
+        s = sweep(unit_score(90.0), ("GC/1.3", "c++", unit_score(100.0)))
+        s.variants[0].inline = "noauto"
+        self.assertEqual(cs.unit_flags_line(s, s.variants[0]),
+                         './dk unit flags game/u.cpp --mw-version GC/1.3 --extra-cflags "-inline noauto"')
+
+
 class UniformTest(unittest.TestCase):
     def test_the_inline_mode_is_replaced(self):
         argv = ["mwcc", "-inline", "auto", "-O4,p", "-inline", "noauto", "-c", "src/u.cpp"]

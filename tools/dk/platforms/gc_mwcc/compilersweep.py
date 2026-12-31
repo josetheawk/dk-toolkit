@@ -176,6 +176,8 @@ def sweep_unit(cfg, unit: dict, versions: list[str], languages: bool) -> Sweep |
     if base.score is None:
         return out
     tries = [Variant(f"GC/{v}", lang) for v in versions if f"GC/{v}" != compiler]
+    other = "auto" if "noauto" in command else "noauto"
+    tries += [Variant(c, lang, inline=other) for c in dict.fromkeys([compiler, *(f"GC/{v}" for v in versions)])]
     if languages and lang == "c++" and c_code([f.name for f in base.score.functions]):
         tries += [Variant(compiler, "c")] + [Variant(f"GC/{v}", "c") for v in versions if f"GC/{v}" != compiler]
     for v in tries:
@@ -197,8 +199,30 @@ def unit_flags_line(s: Sweep, v: Variant) -> str:
         tail = f"  # and compile as {'C' if v.lang == 'c' else 'C++'}: rename src/{path} to src/{new}"
     else:
         tail = ""
-    flags = f"./dk unit flags {path} --mw-version {v.compiler}" if v.compiler != s.base.compiler else f"# {path}"
+    flags = f"./dk unit flags {path}" if v.compiler != s.base.compiler or v.inline else f"# {path}"
+    if v.compiler != s.base.compiler:
+        flags += f" --mw-version {v.compiler}"
+    if v.inline:
+        flags += f' --extra-cflags "-inline {v.inline}"'
     return flags + tail
+
+
+def mixed(sweeps: list[Sweep], least: float = 1.0) -> list[str]:
+    """Settings that raise single functions by `least` points or more yet break others: the source of what
+    breaks was often shaped for the wrong setting (a helper that needs `inline`, one struct for several globals)."""
+    found = []
+    for s in sweeps:
+        for v in s.variants:
+            if v.score is None or s.base.score is None or gains(s.base.score, v.score):
+                continue
+            now = {f.name: f.percent for f in s.base.score.functions}
+            up = sorted(((f.percent - now.get(f.name, 0.0), f.name) for f in v.score.functions
+                         if f.percent - now.get(f.name, 0.0) >= least), reverse=True)
+            lost = compare(s.base.score, v.score)[1]
+            if up and len(lost) <= 5:
+                found.append((len(lost), -up[0][0], f"  MIXED {s.name:<44} {v.label:<26} breaks {len(lost)}, raises "
+                              + ", ".join(f"{n} +{d:.1f}" for d, n in up[:3])))
+    return [line for _, _, line in sorted(found)]
 
 
 def render(sweeps: list[Sweep], every: bool = False) -> tuple[list[str], int]:

@@ -417,7 +417,7 @@ def run_sweep(cfg: Config, args: argparse.Namespace) -> int:
           + (", and as C where the target's code is C" if not args.no_lang else "") + f" ({jobs} at a time)")
     sweeps = compilersweep.run_sweep(cfg, units, versions, not args.no_lang, jobs)
     lines, gained = compilersweep.render(sweeps, args.every)
-    print("\n".join(lines))
+    print("\n".join(lines + compilersweep.mixed(sweeps)))
     broken = [s.name for s in sweeps if s.base.score is None]
     print(f"{gained} of {len(sweeps)} unit(s) gain with no exact function lost (nothing applied)"
           + (f"; {len(broken)} did not compile as they are" if broken else ""))
