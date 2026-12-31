@@ -232,3 +232,12 @@ How to identify the compiler and flags is in the platform notes.
 | `mfcr; srwi.` around a float compare | A `bool` helper's result compared with `false` (`if (IsParallel(d) == false)`) |
 | A whole function rotated by a few registers while its shapes match | Declare every local at the top of the function, C style, and search the declaration orders before trying anything else |
 | `mulhw` pairs shared between `t/60` and `(t/30)%2` | Rounded minutes: `t / 60 + (t / 30) % 2`, both from one variable |
+| Stores to stack slots nothing ever reads, three floats at a time, around vector arithmetic | A vector temporary whose type has a constructor, passed where its BASE type is expected (`const BaseVec&`): operators take the base by reference and return the derived type by value. A temporary bound to its own type is kept in registers and leaves no stores |
+| Every load of a group comes before its first store, where ours goes field by field | The values are arguments of a small setter: `Set(v, x, y, z, color, u, v)`, constants and computed values alike; the second member loaded before the first is a setter too (arguments run right to left) |
+| Loads hoisted above stores in ours, interleaved in the target | A pointer parameter that is `const T*` in ours: reads through it may pass stores. Drop the `const` |
+| `mr rB,rA` where ours has a second `li rB,0` for another loop's counter | One counter variable shared by both loops, declared at the top (`climb` finds these) |
+| `lwz` of the field again right after testing it | The test goes through an inline getter or predicate, the use reads the field |
+| A struct argument copied to the stack before another argument is computed | The callee takes the struct by reference, and the copy is a by-value local or inline parameter of the caller's helper |
+| Index added to the element's offset (`add; addi off; stwx base`) where ours adds the offset to the object first | A typed array member `o->items[i]`, not a cast or an accessor taking a byte offset |
+| `cmplwi n,0; ble` in place of `li i,0; cmplw i,n; bge` before a counted loop | The count is `unsigned long`, the counter `unsigned int` (or the reverse): equal types fold the first test |
+| Extra argument registers loaded before a call to a library function | The local prototype has parameters the real one lacks: compare every declaration of the function in the tree |

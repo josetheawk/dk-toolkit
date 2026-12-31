@@ -52,6 +52,11 @@ class SyncTest(unittest.TestCase):
         git(root, "add", "-A")
         git(root, "commit", "-q", "-m", msg)
 
+    def test_a_worktree_finds_the_repo_beside_the_main_checkout(self):
+        tree = self.project / "worktrees" / "w"
+        git(self.project, "worktree", "add", "-q", str(tree), "-b", "w")
+        self.assertEqual(toolkitcmd.toolkit_repo(load(tree)).resolve(), self.toolkit.resolve())
+
     def test_no_base_refuses_until_one_is_recorded(self):
         code, out = self.run_cmd("export")
         self.assertEqual(code, USAGE)

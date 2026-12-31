@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import re
 import shutil
 import subprocess
@@ -36,6 +37,7 @@ from pathlib import Path
 from .command import MISMATCH, OK, USAGE, Command, hint
 from .config import Config
 from .exportscan import scan
+from .usage import main_checkout
 
 OWNED = ("dk", "tools/dk", "tests", "playbook")
 _SKIP_PARTS = {"__pycache__", ".pytest_cache"}
@@ -163,8 +165,17 @@ def _report(added, changed, removed) -> None:
     print(f"{len(added)} added, {len(changed)} changed, {len(removed)} removed")
 
 
-def run(cfg: Config, args: argparse.Namespace) -> int:
+def toolkit_repo(cfg: Config) -> Path | None:
+    """[toolkit] repo; in a git worktree a relative path counts from the main checkout, like the oracle's."""
     repo = cfg.toolkit_repo
+    main = main_checkout(cfg.root)
+    if repo is None or repo.is_dir() or main == Path(cfg.root):
+        return repo
+    return Path(os.path.normpath(main / os.path.relpath(repo, cfg.root)))
+
+
+def run(cfg: Config, args: argparse.Namespace) -> int:
+    repo = toolkit_repo(cfg)
     if repo is None:
         print("error: dk.toml has no [toolkit] repo")
         return USAGE
